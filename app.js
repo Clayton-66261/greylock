@@ -848,7 +848,7 @@ const Cloud = (() => {
       groupSubs.set(gid, F.onSnapshot(F.doc(db, "groups", gid), (snap) => {
         if (cacheMiss(snap)) return;
         const g = snap.exists() ? { ...snap.data(), id: snap.id } : null;
-        if (!g || !(g.members || []).includes(uidNow())) { dropGroup(gid); return; }
+        if (!g || !(g.members || []).includes(uidNow())) { dropGroup(gid, !g); return; }
         state.groups.set(gid, g);
         if (gid === activeId) state.group = g;
         emit("auth");
@@ -861,7 +861,9 @@ const Cloud = (() => {
     if (active !== activeId) attachActive(active);
   }
   // the group was deleted or the owner removed us
-  function dropGroup(gid) {
+  function dropGroup(gid, deleted) {
+    const known = state.groups.get(gid);
+    if (deleted && known) F.updateDoc(F.doc(db, "users", uidNow()), { [`pastGroups.${gid}`]: { name: known.name || "Group", at: Date.now() } }).catch(() => {});
     const f = groupSubs.get(gid);
     if (f) f();
     groupSubs.delete(gid);
@@ -923,7 +925,7 @@ const Cloud = (() => {
     if (code.length !== 8) throw new Error("Invite codes are 8 letters and numbers.");
     const ref = F.doc(db, "groups", code);
     const snap = await F.getDoc(ref);
-    if (!snap.exists()) throw new Error("No group uses that code. Check it with whoever sent it.");
+    if (!snap.exists()) throw Object.assign(new Error("No group uses that code right now. If it was deleted, you can restore it."), { code: "group-missing", groupCode: code });
     const g = snap.data();
     if (!(g.members || []).includes(uid)) {
       if (g.locked) throw new Error("That group isn’t taking new members right now.");
@@ -931,14 +933,57 @@ const Cloud = (() => {
     }
     await F.setDoc(F.doc(db, "users", uid), { groupIds: F.arrayUnion(code), activeGroupId: code }, { merge: true });
   }
+  // copies the pins you made in a group into your private pins, optionally removing them from the group
+  async function keepMyPins(gid, removeFromGroup) {
+    const uid = uidNow();
+    const snap = await getDocsSmart(F.collection(db, "groups", gid, "pins"));
+    let n = 0;
+    for (const d of snap.docs) {
+      const p = d.data();
+      if (p.ownerUid !== uid) continue;
+      const { src, ...rest } = p;
+      await F.setDoc(F.doc(db, "users", uid, "pins", d.id), { ...rest, id: d.id, shared: false });
+      const m = await getDocSmart(F.doc(d.ref, "media", "photo")).catch(() => null);
+      if (m && m.exists()) await F.setDoc(F.doc(db, "users", uid, "pins", d.id, "media", "photo"), m.data());
+      if (removeFromGroup) {
+        await F.deleteDoc(F.doc(d.ref, "media", "photo")).catch(() => {});
+        await F.deleteDoc(d.ref);
+      }
+      n++;
+    }
+    return n;
+  }
   async function leaveGroup(gid = activeId) {
     const g = state.groups.get(gid), uid = uidNow();
-    if (!g) return;
-    await F.deleteDoc(F.doc(db, "groups", gid, "live", uid)).catch(() => {});
-    if (g.ownerUid === uid) await F.deleteDoc(F.doc(db, "groups", gid));
-    else await F.updateDoc(F.doc(db, "groups", gid), { members: F.arrayRemove(uid), [`names.${uid}`]: F.deleteField() });
+    if (!g) return { kept: 0, owner: false };
+    const owner = g.ownerUid === uid;
+    const kept = await keepMyPins(gid, owner).catch(() => 0);
+    if (owner) {
+      // nobody's last location should linger in a deleted group
+      const live = await getDocsSmart(F.collection(db, "groups", gid, "live")).catch(() => null);
+      for (const d of live ? live.docs : []) await F.deleteDoc(d.ref).catch(() => {});
+      await F.deleteDoc(F.doc(db, "groups", gid));
+    } else {
+      await F.deleteDoc(F.doc(db, "groups", gid, "live", uid)).catch(() => {});
+      await F.updateDoc(F.doc(db, "groups", gid), { members: F.arrayRemove(uid), [`names.${uid}`]: F.deleteField() });
+    }
     const rest = idsOf(state.profile).filter((x) => x !== gid);
     await F.setDoc(F.doc(db, "users", uid), { groupIds: F.arrayRemove(gid), activeGroupId: rest[0] || null }, { merge: true });
+    if (owner) await F.updateDoc(F.doc(db, "users", uid), { [`pastGroups.${gid}`]: { name: g.name || "Group", at: Date.now() } }).catch(() => {});
+    return { kept, owner };
+  }
+  // a deleted group's other pins are still stored under its code; re-creating the group makes them readable again
+  async function restoreGroup(raw, name) {
+    const code = cleanCode(raw), uid = uidNow();
+    if (code.length !== 8) throw new Error("Invite codes are 8 letters and numbers.");
+    const ref = F.doc(db, "groups", code);
+    const snap = await F.getDoc(ref);
+    if (snap.exists()) throw new Error("That group still exists. Use Join instead.");
+    const past = (state.profile && state.profile.pastGroups && state.profile.pastGroups[code]) || {};
+    await F.setDoc(ref, { name: name || past.name || "Restored group", ownerUid: uid, members: [uid], names: { [uid]: myName() }, locked: false, created: Date.now(), restored: Date.now() });
+    await F.setDoc(F.doc(db, "users", uid), { groupIds: F.arrayUnion(code), activeGroupId: code }, { merge: true });
+    await F.updateDoc(F.doc(db, "users", uid), { [`pastGroups.${code}`]: F.deleteField() }).catch(() => {});
+    return code;
   }
   async function removeMember(memberUid) {
     await F.updateDoc(F.doc(db, "groups", activeId), { members: F.arrayRemove(memberUid), [`names.${memberUid}`]: F.deleteField() });
@@ -1063,7 +1108,7 @@ const Cloud = (() => {
 
   return {
     state, init, on: (h) => handlers.add(h), signedIn: () => !!state.user, myName, uid: uidNow, cleanCode,
-    activeId: () => activeId, groupIds: () => (state.profile ? idsOf(state.profile) : null), switchGroup,
+    activeId: () => activeId, groupIds: () => (state.profile ? idsOf(state.profile) : null), switchGroup, restoreGroup,
     signUp, signIn, signOut, resetPassword, createGroup, joinGroup, leaveGroup, removeMember, setLocked,
     sendLive, stopLive, savePin, deletePin, getPhoto, optimistic, listTracks, getTrack, saveTrack, renameTrack, deleteTrack, deleteAccount, rename,
   };
@@ -1509,8 +1554,10 @@ function renderGroup(open) {
         <div class="sec"><h3>${first ? "Or start a new group" : "Start another group"}</h3><div class="row"><input class="input grow" id="groupName" placeholder="Group name" maxlength="40"><button class="btn" data-act="group-create">Create</button></div></div>
         <div class="warn" id="groupErr" hidden></div>`;
     const myGroups = [...s.groups.values()].sort((x, y) => (x.name || "").localeCompare(y.name || ""));
+    const past = Object.entries((s.profile && s.profile.pastGroups) || {}).filter(([code]) => !s.groups.has(code)).sort((a, b) => (b[1].at || 0) - (a[1].at || 0)).slice(0, 5);
+    const pastHtml = past.length ? `<div class="sec"><h3>Deleted groups</h3><p class="note" style="margin-top:0">Restoring brings back the shared pins still saved in it. You become its owner and can invite people again.</p><ul class="list">${past.map(([code, info]) => `<li><div class="item"><span class="meta"><b>${esc(info.name || "Group")}</b><small>${esc(code.slice(0, 4) + "-" + code.slice(4))}${info.at ? `, deleted ${esc(fmtShort(new Date(info.at)))}` : ""}</small></span><button class="btn" style="min-height:40px;padding:0 14px" data-act="group-restore" data-code="${code}">Restore</button></div></li>`).join("")}</ul></div>` : "";
     if (!g) {
-      html += myGroups.length ? `<div class="sec"><p class="muted">Loading your group…</p></div>` : joinCreate(true);
+      html += myGroups.length ? `<div class="sec"><p class="muted">Loading your group…</p></div>` : joinCreate(true) + pastHtml;
     } else {
       const isOwner = g.ownerUid === me_.uid;
       const code = `${g.id.slice(0, 4)}-${g.id.slice(4)}`;
@@ -1541,7 +1588,7 @@ function renderGroup(open) {
             <span class="row">${sharing ? `<button class="btn" style="min-height:40px;padding:0 12px" data-act="mate-go" data-uid="${mb.uid}">Find</button>` : ""}${isOwner && mb.uid !== me_.uid ? `<button class="btn danger" style="min-height:40px;padding:0 12px" data-act="group-remove" data-uid="${mb.uid}" aria-label="Remove ${esc(mb.name)}">Remove</button>` : ""}</span></div></li>`;
         }).join("")}</ul>
         ${isOwner ? `<button class="toggle" data-act="group-lock" aria-pressed="${!!g.locked}"><span class="t-text">Lock the group<small>Stops anyone new from joining with the code</small></span><span class="switch"></span></button>` : ""}</div>`;
-      html += joinCreate(false);
+      html += joinCreate(false) + pastHtml;
     }
     const localCount = localPins.length;
     if (localCount) {
@@ -2608,7 +2655,13 @@ document.addEventListener("click", async (e) => {
     }
     case "group-join": {
       try { await Cloud.joinGroup($("#joinCode").value); $("#sheetBody").scrollTop = 0; toast("You’re in"); }
-      catch (err) { showErr("groupErr", friendlyError(err)); }
+      catch (err) {
+        showErr("groupErr", friendlyError(err));
+        if (err.code === "group-missing") {
+          const box = $("#groupErr");
+          if (box) box.insertAdjacentHTML("beforeend", `<div class="actions" style="margin-top:8px"><button class="btn primary" data-act="group-restore" data-code="${esc(err.groupCode)}">Restore this group</button></div>`);
+        }
+      }
       return;
     }
     case "group-share": {
@@ -2630,9 +2683,28 @@ document.addEventListener("click", async (e) => {
     case "group-leave": {
       const g = Cloud.state.group;
       const owner = g.ownerUid === Cloud.uid();
-      if (!confirm(owner ? `Delete “${g.name}” for everyone? Shared pins in it will be lost.` : `Leave “${g.name}”? You’ll stop seeing its shared pins.`)) return;
+      if (!confirm(owner
+        ? `Delete “${g.name}” for everyone?\n\nPins you added move to your private pins. Other members’ pins stay with the deleted group, and you can restore it later.`
+        : `Leave “${g.name}”?\n\nYou’ll keep private copies of the pins you shared, and they stay in the group too.`)) return;
       if (share.groups.includes(g.id)) setSharing(false, g.id);
-      try { await Cloud.leaveGroup(g.id); toast(owner ? "Group deleted" : "You left the group"); } catch (err) { toast(friendlyError(err), 4000); }
+      toast(owner ? "Deleting group…" : "Leaving group…");
+      try {
+        const r = await Cloud.leaveGroup(g.id);
+        const kept = r.kept ? ` ${r.kept} of your pin${r.kept === 1 ? "" : "s"} ${owner ? "moved" : "copied"} to your private pins.` : "";
+        toast((owner ? "Group deleted." : "You left the group.") + kept, 4200);
+      } catch (err) { toast(friendlyError(err), 4000); }
+      return;
+    }
+    case "group-restore": {
+      const code = el.dataset.code;
+      const past = ((Cloud.state.profile || {}).pastGroups || {})[code];
+      const name = past ? past.name : prompt("Name for the restored group", "Restored group");
+      if (name === null) return;
+      try {
+        await Cloud.restoreGroup(code, name);
+        $("#sheetBody").scrollTop = 0;
+        toast("Group restored. Its saved pins will reappear, and you can share the code again.", 4200);
+      } catch (err) { showErr("groupErr", friendlyError(err)); }
       return;
     }
     case "share-toggle": { const gid = Cloud.activeId(); return setSharing(!share.groups.includes(gid), gid); }
