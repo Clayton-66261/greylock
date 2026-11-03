@@ -3,7 +3,7 @@
    - map tiles: saved-area cache first, then a capped runtime cache, then network
    - data APIs (parcel lookups, weather): straight to network; the app keeps its own copies */
 
-const VERSION = "greylock-v1.3.0";
+const VERSION = "greylock-v1.3.1";
 const SHELL_CACHE = `${VERSION}-shell`;
 const OFFLINE_TILES = "greylock-tiles-offline";   // tiles from saved areas, never trimmed here
 const RUNTIME_TILES = "greylock-tiles-runtime";   // tiles you scrolled past, capped
@@ -98,7 +98,7 @@ async function tileResponse(req) {
     // Ask for a CORS response so the cached copy is not an opaque blob
     const res = await fetch(key, { mode: "cors", credentials: "omit" });
     if (res.ok) {
-      runtime.put(key, res.clone()).then(() => trimRuntime(runtime)).catch(() => {});
+      runtime.put(key, res.clone()).then(() => { if (++putsSinceTrim >= 300) { putsSinceTrim = 0; trimRuntime(runtime); } }).catch(() => {});
     }
     return res;
   } catch (e) {
@@ -110,7 +110,7 @@ async function tileResponse(req) {
   }
 }
 
-let trimming = false;
+let trimming = false, putsSinceTrim = 0;
 async function trimRuntime(cache) {
   if (trimming) return;
   trimming = true;

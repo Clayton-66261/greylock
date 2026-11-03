@@ -210,7 +210,7 @@ function exportUrl(base, z, x, y) {
   const S = 2 * Math.PI * 6378137, span = S / Math.pow(2, z);
   const minx = -S / 2 + x * span, maxx = minx + span, maxy = S / 2 - y * span, miny = maxy - span;
   return `${base}/export?bbox=${minx.toFixed(3)},${miny.toFixed(3)},${maxx.toFixed(3)},${maxy.toFixed(3)}` +
-    "&bboxSR=3857&imageSR=3857&size=512,512&dpi=192&format=png32&transparent=true&layers=show:0&f=image";
+    "&bboxSR=3857&imageSR=3857&size=256,256&dpi=96&format=png32&transparent=true&layers=show:0&f=image";
 }
 function tileUrl(id, z, x, y) {
   const t = TILESETS[id];
@@ -220,7 +220,7 @@ function tileUrl(id, z, x, y) {
 
 /* ================= map ================= */
 const map = L.map("map", {
-  zoomControl: false, maxZoom: 21, minZoom: 6, zoomSnap: 0.5, wheelPxPerZoomLevel: 90,
+  zoomControl: false, maxZoom: 20, minZoom: 6, zoomSnap: 0.5, wheelPxPerZoomLevel: 90,
   maxBounds: [[40.4, -75.6], [44.2, -68.4]], maxBoundsViscosity: 0.8,
 });
 map.attributionControl.setPrefix(false);
@@ -233,21 +233,25 @@ const ExportLayer = L.TileLayer.extend({
 });
 function makeLayer(id) {
   const t = TILESETS[id];
-  const o = { maxZoom: 21, maxNativeZoom: t.maxNative, minZoom: t.minZoom || 0, opacity: t.opacity ?? 1, zIndex: t.z ?? 1,
-    className: t.className || "", tileset: id, keepBuffer: 2 };
+  const o = { maxZoom: 20, maxNativeZoom: t.maxNative, minZoom: t.minZoom || 0, opacity: t.opacity ?? 1, zIndex: t.z ?? 1,
+    className: t.className || "", tileset: id, keepBuffer: 1, updateWhenZooming: false, updateWhenIdle: true };
   const layer = t.exportBase ? new ExportLayer("", o) : L.tileLayer(t.url, o);
   // When a tile can't load (no signal, or zoomed past what was saved), stretch the
   // closest cached parent tile into its place instead of leaving a hole.
   layer.on("tileerror", async (ev) => {
     const tile = ev.tile, c = ev.coords;
-    if (!tile || tile.dataset.fallback) return;
+    if (!tile || tile.dataset.fallback || mapZooming || fallbackBusy >= 4) return;
     tile.dataset.fallback = "1";
-    const src = await parentTileImage(id, c.z, c.x, c.y);
-    if (src) tile.src = src;
+    fallbackBusy++;
+    try {
+      const src = await parentTileImage(id, c.z, c.x, c.y);
+      if (src && tile.isConnected) tile.src = src;
+    } finally { fallbackBusy--; }
   });
   return layer;
 }
 const OPAQUE_LAYERS = new Set(["aerial", "aerialUnder", "topo", "usgs"]);
+let mapZooming = false, fallbackBusy = 0;
 async function parentTileImage(id, z, x, y) {
   if (!window.caches || !window.createImageBitmap) return null;
   try {
@@ -264,7 +268,9 @@ async function parentTileImage(id, z, x, y) {
       ctx.imageSmoothingQuality = "high";
       ctx.drawImage(bmp, sx, sy, size, size, 0, 0, 256, 256);
       bmp.close && bmp.close();
-      return OPAQUE_LAYERS.has(id) ? cv.toDataURL("image/jpeg", 0.86) : cv.toDataURL("image/png");
+      const url = OPAQUE_LAYERS.has(id) ? cv.toDataURL("image/jpeg", 0.86) : cv.toDataURL("image/png");
+      cv.width = cv.height = 0; // Safari counts canvas memory until it's released
+      return url;
     }
   } catch (e) { /* no usable parent */ }
   return null;
@@ -361,8 +367,17 @@ function startGPS() {
   gpsWatch = navigator.geolocation.watchPosition(onPos, onPosErr, { enableHighAccuracy: true, maximumAge: 3000, timeout: 30000 });
 }
 map.on("dragstart", () => { if (follow) { follow = false; $("#btnLocate").classList.remove("follow"); } });
-map.on("moveend", () => refreshSafetySoon());
-map.on("zoomend", () => { updateSafeWeights(); refreshSafetySoon(); });
+map.on("zoomstart", () => {
+  mapZooming = true;
+  const p = map.getPane("safe");
+  if (p) p.style.visibility = "hidden";
+});
+map.on("zoomend", () => { mapZooming = false; updateSafeWeights(); refreshSafetySoon(); });
+map.on("moveend", () => {
+  refreshSafetySoon();
+  const p = map.getPane("safe");
+  if (p && p.style.visibility === "hidden" && !mapZooming) requestAnimationFrame(() => { if (!mapZooming) p.style.visibility = ""; });
+});
 
 let compassOn = false;
 const drawHeadingThrottled = throttle(drawHeading, 120);
@@ -732,12 +747,13 @@ function renderLand(pt, parcel, os, source, failed, parcelCount) {
   }
   const sz = prefs.overlays.safety ? safetyAt(pt) : null;
   if (prefs.overlays.safety) {
-    const ft = (m) => (m === Infinity ? null : Math.round(m / FT_M));
+    // the loaded data is complete out to about 525 ft, so only distances within 500 ft are exact
+    const ft = (m) => (m === Infinity || m > 500 * FT_M ? null : Math.round(m / FT_M));
     if (!sz) html += `<div class="sec"><h3>Safety zones</h3><p class="note" style="margin-top:0">Not loaded for this spot yet. Zoom in here with signal, or save the area for offline.</p></div>`;
     else {
       const home = ft(sz.home), paved = ft(sz.paved), dirt = ft(sz.dirt);
       const inHome = home !== null && home <= SAFE.homeFt, inPaved = paved !== null && paved <= SAFE.roadFt, inDirt = dirt !== null && dirt <= SAFE.roadFt;
-      const row = (label, v, limit, inside) => `<dt>${label}</dt><dd>${v === null ? "None nearby" : v === 0 ? "You’re on it" : `${v.toLocaleString()} ft`}${inside ? ` <b style="color:var(--private)">inside ${limit} ft</b>` : ""}</dd>`;
+      const row = (label, v, limit, inside) => `<dt>${label}</dt><dd>${v === null ? "More than 500 ft" : v === 0 ? "You’re on it" : `${v.toLocaleString()} ft`}${inside ? ` <b style="color:var(--private)">inside ${limit} ft</b>` : ""}</dd>`;
       html += `<div class="sec"><h3>Safety zones</h3>
         ${inHome || inPaved ? `<div class="warn" style="margin:0 0 8px">${inHome ? "Within 500 ft of a home: you need the owner’s or occupant’s permission to hunt here." : ""}${inHome && inPaved ? " " : ""}${inPaved ? "Within 150 ft of a paved road: no shooting here." : ""}</div>` : ""}
         <dl class="kv">${row("Nearest home", home, 500, inHome)}${row("Paved road", paved, 150, inPaved)}${row("Dirt road", dirt, 150, inDirt)}</dl>
@@ -2208,7 +2224,7 @@ async function deleteArea(id) {
 const SAFE = {
   roads: "https://services1.arcgis.com/hGdibHYSPO59RG1h/arcgis/rest/services/MassDOTRoads_gdb/FeatureServer/0",
   buildings: "https://services1.arcgis.com/hGdibHYSPO59RG1h/arcgis/rest/services/Building_Structures/FeatureServer/0",
-  minZoom: 14.5, tileZ: 14, roadFt: 150, homeFt: 500, maxAgeDays: 60, color: "#E0201B",
+  minZoom: 15, tileZ: 14, roadFt: 150, homeFt: 500, maxAgeDays: 60, color: "#E0201B",
 };
 const FT_M = 0.3048;
 const safeTiles = new Map();      // "x:y" -> { data, layers }
@@ -2218,13 +2234,12 @@ const x2lng = (x, n) => (x / n) * 360 - 180;
 const y2lat = (y, n) => Math.atan(Math.sinh(Math.PI - (2 * Math.PI * y) / n)) / toR;
 
 function initSafePanes() {
-  for (const [name, z, op] of [["safeDirt", 410, 0.24], ["safeMain", 411, 0.42]]) {
-    const p = map.createPane(name);
-    p.style.zIndex = z;
-    p.style.opacity = op;
-    p.style.pointerEvents = "none";
-  }
-  safeRenderers = { dirt: L.canvas({ pane: "safeDirt", padding: 0.6 }), main: L.canvas({ pane: "safeMain", padding: 0.6 }) };
+  const p = map.createPane("safe");
+  p.style.zIndex = 410;
+  p.style.opacity = 0.42;
+  p.style.pointerEvents = "none";
+  const r = L.canvas({ pane: "safe", padding: 0.1 });
+  safeRenderers = { dirt: r, main: r };
 }
 function safeWeights() {
   const pxPerM = (256 * Math.pow(2, map.getZoom())) / (40075016.686 * Math.cos(map.getCenter().lat * toR));
@@ -2257,13 +2272,26 @@ async function fetchSafeTile(x, y) {
     const dirt = [1, 2].includes(Number(f.properties && f.properties.SURFACE_TP)); // earth, gravel
     for (const line of linesOf(f.geometry)) (dirt ? data.dirt : data.paved).push(toLL(line));
   }
-  const res = parcels.filter((f) => f.geometry && isResidential(f.properties || {})).map((f) => ({ g: f.geometry, bb: ringBox(polysOf(f.geometry).flat(2)) }));
+  // bucket residential parcels into a grid so each building only checks parcels near it
+  const CELL = 0.002, grid = new Map();
+  for (const f of parcels) {
+    if (!f.geometry || !isResidential(f.properties || {})) continue;
+    const r = { g: f.geometry, bb: ringBox(polysOf(f.geometry).flat(2)) };
+    for (let gx = Math.floor(r.bb[0] / CELL); gx <= Math.floor(r.bb[2] / CELL); gx++) {
+      for (let gy = Math.floor(r.bb[1] / CELL); gy <= Math.floor(r.bb[3] / CELL); gy++) {
+        const k = gx + ":" + gy;
+        if (!grid.has(k)) grid.set(k, []);
+        grid.get(k).push(r);
+      }
+    }
+  }
   for (const f of bldgs) {
     for (const poly of polysOf(f.geometry)) {
       const ring = poly[0];
       if (!ring || ring.length < 3) continue;
       const cx = ring.reduce((t, c) => t + c[0], 0) / ring.length, cy = ring.reduce((t, c) => t + c[1], 0) / ring.length;
-      const home = res.some((r) => cx >= r.bb[0] && cx <= r.bb[2] && cy >= r.bb[1] && cy <= r.bb[3] && geomContains(r.g, cx, cy));
+      const near = grid.get(Math.floor(cx / CELL) + ":" + Math.floor(cy / CELL)) || [];
+      const home = near.some((r) => cx >= r.bb[0] && cx <= r.bb[2] && cy >= r.bb[1] && cy <= r.bb[3] && geomContains(r.g, cx, cy));
       if (home) data.homes.push(toLL(ring));
     }
   }
@@ -2274,9 +2302,9 @@ function drawSafeTile(key) {
   if (!st || st.layers || !st.data) return;
   const w = safeWeights();
   const g = L.layerGroup();
-  const line = (pts, renderer) => { const l = L.polyline(pts, { renderer, color: SAFE.color, weight: w.road, opacity: 1, lineCap: "round", lineJoin: "round", interactive: false, smoothFactor: 1 }); l._safe = "road"; g.addLayer(l); };
-  st.data.dirt.forEach((pts) => line(pts, safeRenderers.dirt));
-  st.data.paved.forEach((pts) => line(pts, safeRenderers.main));
+  const line = (pts, opacity) => { const l = L.polyline(pts, { renderer: safeRenderers.main, color: SAFE.color, weight: w.road, opacity, lineCap: "round", lineJoin: "round", interactive: false, smoothFactor: 1.5 }); l._safe = "road"; g.addLayer(l); };
+  st.data.dirt.forEach((pts) => line(pts, 0.55));
+  st.data.paved.forEach((pts) => line(pts, 1));
   st.data.homes.forEach((ring) => {
     const p = L.polygon(ring, { renderer: safeRenderers.main, color: SAFE.color, weight: w.home, opacity: 1, fill: true, fillColor: SAFE.color, fillOpacity: 1, lineJoin: "round", interactive: false });
     p._safe = "home";
@@ -2325,7 +2353,7 @@ let safeRefreshing = false;
 async function refreshSafety() {
   if (!safeRenderers) return;
   const on = !!prefs.overlays.safety && map.getZoom() >= SAFE.minZoom;
-  ["safeDirt", "safeMain"].forEach((p) => { map.getPane(p).style.display = on ? "" : "none"; });
+  map.getPane("safe").style.display = on ? "" : "none";
   if (!on) return;
   const want = visibleSafeTiles();
   const keep = new Set(visibleSafeTiles(1).map(([x, y]) => `${x}:${y}`));
