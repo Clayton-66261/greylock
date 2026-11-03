@@ -129,7 +129,7 @@ const MA_BOUNDS = { s: 41.18, w: -73.55, n: 42.9, e: -69.85 };
 
 /* ================= storage ================= */
 const PREF_KEY = "greylock.prefs";
-const DEFAULT_OVERLAYS = { openspace: true, parcels: true, lidar: false, labels: true, wmz: false, areas: true };
+const DEFAULT_OVERLAYS = { openspace: true, parcels: true, lidar: false, labels: true, wmz: false, areas: true, safety: true };
 const prefs = Object.assign({ base: "aerial", theme: "auto", keepAwake: true, view: null, cone: false, seenInstall: false }, JSON.parse(localStorage.getItem(PREF_KEY) || "{}"));
 prefs.overlays = Object.assign({}, DEFAULT_OVERLAYS, prefs.overlays || {});
 const savePrefs = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch (e) { /* storage full */ } };
@@ -286,6 +286,7 @@ function setOverlay(id, on) {
   if (TILE_OVERLAYS.includes(id)) {
     if (on) layerFor(id).addTo(map); else map.removeLayer(layerFor(id));
   } else if (id === "wmz") setWMZ(on);
+  else if (id === "safety") refreshSafety();
   else if (id === "areas") drawAreaOutlines();
 }
 setBase(prefs.base);
@@ -360,6 +361,8 @@ function startGPS() {
   gpsWatch = navigator.geolocation.watchPosition(onPos, onPosErr, { enableHighAccuracy: true, maximumAge: 3000, timeout: 30000 });
 }
 map.on("dragstart", () => { if (follow) { follow = false; $("#btnLocate").classList.remove("follow"); } });
+map.on("moveend", () => refreshSafetySoon());
+map.on("zoomend", () => { updateSafeWeights(); refreshSafetySoon(); });
 
 let compassOn = false;
 const drawHeadingThrottled = throttle(drawHeading, 120);
@@ -725,6 +728,20 @@ function renderLand(pt, parcel, os, source, failed, parcelCount) {
         ${o.OLI_1_ORG ? `<dt>Interest</dt><dd>${esc(nice(o.OLI_1_ORG))}${o.OLI_1_INT ? ` (${esc(decode("OLI_1_INT", o.OLI_1_INT))})` : ""}</dd>` : ""}
         ${o.GIS_ACRES ? `<dt>Acres</dt><dd>${(+o.GIS_ACRES).toFixed(1)}</dd>` : ""}
       </dl></div>`;
+    }
+  }
+  const sz = prefs.overlays.safety ? safetyAt(pt) : null;
+  if (prefs.overlays.safety) {
+    const ft = (m) => (m === Infinity ? null : Math.round(m / FT_M));
+    if (!sz) html += `<div class="sec"><h3>Safety zones</h3><p class="note" style="margin-top:0">Not loaded for this spot yet. Zoom in here with signal, or save the area for offline.</p></div>`;
+    else {
+      const home = ft(sz.home), paved = ft(sz.paved), dirt = ft(sz.dirt);
+      const inHome = home !== null && home <= SAFE.homeFt, inPaved = paved !== null && paved <= SAFE.roadFt, inDirt = dirt !== null && dirt <= SAFE.roadFt;
+      const row = (label, v, limit, inside) => `<dt>${label}</dt><dd>${v === null ? "None nearby" : v === 0 ? "You’re on it" : `${v.toLocaleString()} ft`}${inside ? ` <b style="color:var(--private)">inside ${limit} ft</b>` : ""}</dd>`;
+      html += `<div class="sec"><h3>Safety zones</h3>
+        ${inHome || inPaved ? `<div class="warn" style="margin:0 0 8px">${inHome ? "Within 500 ft of a home: you need the owner’s or occupant’s permission to hunt here." : ""}${inHome && inPaved ? " " : ""}${inPaved ? "Within 150 ft of a paved road: no shooting here." : ""}</div>` : ""}
+        <dl class="kv">${row("Nearest home", home, 500, inHome)}${row("Paved road", paved, 150, inPaved)}${row("Dirt road", dirt, 150, inDirt)}</dl>
+        <p class="note">Homes are buildings on parcels assessed as residential. Driveways, logging roads and homes across the state line aren’t included, so look around you.</p></div>`;
     }
   }
   const from = me ? `${fmtDist(distM(me, pt))} ${dir16(bearingDeg(me, pt))} of you` : "";
@@ -2076,7 +2093,7 @@ function renderDownload() {
     <div class="seg" role="group" aria-label="Detail level">${[[16, "Standard"], [17, "Detailed"], [18, "Max"]].map(([z, l]) => `<button class="${maxZoom === z ? "on" : ""}" data-act="dl-zoom" data-z="${z}">${l}</button>`).join("")}</div>
     <label class="f">Layers</label>
     ${choices.map((id) => `<button class="toggle" data-act="dl-layer" data-id="${id}" aria-pressed="${sel.includes(id)}"><span class="t-text">${esc(TILESETS[id].label)}</span><span class="switch"></span></button>`).join("")}
-    <button class="toggle" data-act="dl-features" aria-pressed="${dlState.features}"><span class="t-text">Owner and public-land details<small>Lets you tap a parcel offline</small></span><span class="switch"></span></button>
+    <button class="toggle" data-act="dl-features" aria-pressed="${dlState.features}"><span class="t-text">Owner details and safety zones<small>Lets you tap a parcel and see safety zones offline</small></span><span class="switch"></span></button>
     <p class="${tooBig ? "warn" : "note"}" id="dlEst">${est.tiles.toLocaleString()} tiles, about ${est.mb < 1 ? "<1" : Math.round(est.mb)} MB${tooBig ? ". That’s too many; zoom in or lower the detail." : ""}</p>
     <div class="actions"><button class="btn primary" data-act="dl-start" ${tooBig || !sel.length ? "disabled" : ""}>Download</button><button class="btn" data-act="tab" data-tab="layers">Back</button></div>
   </div>`;
@@ -2136,6 +2153,9 @@ async function runDownload() {
     const txt = $("#dlTxt"); if (txt) txt.textContent = "Saving owner and public-land details…";
     feats.parcels = await pageFeatures(SRC.parcels, st.bounds, PARCEL_FIELDS, 0.00001, 15000);
     feats.openspace = await pageFeatures(SRC.openspaceFS, st.bounds, OS_FIELDS, 0.00002, 5000);
+    const sFailed = await saveSafetyForArea(st.bounds, (d, t) => { const e = $("#dlTxt"); if (e) e.textContent = `Saving safety zones (${d} of ${t})…`; });
+    if (sFailed) toast("Some safety zones couldn’t be saved. Save the area again with better signal.", 4200);
+    refreshSafety();
   }
   const area = { id: uid(), name: st.name, bounds: st.bounds, maxZoom: st.maxZoom, layers: st.layers, keys, tiles: keys.length, bytes, created: Date.now(), parcels: feats.parcels.length, openspace: feats.openspace.length };
   await DB.put("areas", area);
@@ -2147,7 +2167,7 @@ async function runDownload() {
   toast(`Saved “${area.name}” for offline use`);
   if (sheetKind === "download") renderLayers(true);
 }
-async function pageFeatures(base, b, fields, simplify, cap) {
+async function pageFeatures(base, b, fields, simplify, cap, strict) {
   const out = [];
   const size = 1000;
   for (let off = 0; off < cap; off += size) {
@@ -2156,7 +2176,7 @@ async function pageFeatures(base, b, fields, simplify, cap) {
       const fs = fc.features || [];
       out.push(...fs);
       if (fs.length < size) break;
-    } catch (e) { break; }
+    } catch (e) { if (strict) throw e; break; }
   }
   return out;
 }
@@ -2178,6 +2198,201 @@ async function deleteArea(id) {
   drawAreaOutlines();
   toast("Saved area deleted");
   renderLayers();
+}
+
+/* ================= safety zones ================= */
+// Red buffers where Massachusetts law limits hunting: 150 ft from roads and 500 ft from
+// homes. Each road or building is traced with a line exactly twice the buffer distance
+// wide, rescaled at every zoom, and drawn opaque inside a translucent pane so overlaps
+// merge into one even shade.
+const SAFE = {
+  roads: "https://services1.arcgis.com/hGdibHYSPO59RG1h/arcgis/rest/services/MassDOTRoads_gdb/FeatureServer/0",
+  buildings: "https://services1.arcgis.com/hGdibHYSPO59RG1h/arcgis/rest/services/Building_Structures/FeatureServer/0",
+  minZoom: 14.5, tileZ: 14, roadFt: 150, homeFt: 500, maxAgeDays: 60, color: "#E0201B",
+};
+const FT_M = 0.3048;
+const safeTiles = new Map();      // "x:y" -> { data, layers }
+const safeLoading = new Map();    // "x:y" -> promise
+let safeRenderers = null, safeWarned = false;
+const x2lng = (x, n) => (x / n) * 360 - 180;
+const y2lat = (y, n) => Math.atan(Math.sinh(Math.PI - (2 * Math.PI * y) / n)) / toR;
+
+function initSafePanes() {
+  for (const [name, z, op] of [["safeDirt", 410, 0.24], ["safeMain", 411, 0.42]]) {
+    const p = map.createPane(name);
+    p.style.zIndex = z;
+    p.style.opacity = op;
+    p.style.pointerEvents = "none";
+  }
+  safeRenderers = { dirt: L.canvas({ pane: "safeDirt", padding: 0.6 }), main: L.canvas({ pane: "safeMain", padding: 0.6 }) };
+}
+function safeWeights() {
+  const pxPerM = (256 * Math.pow(2, map.getZoom())) / (40075016.686 * Math.cos(map.getCenter().lat * toR));
+  return { road: 2 * SAFE.roadFt * FT_M * pxPerM, home: 2 * SAFE.homeFt * FT_M * pxPerM };
+}
+// DOR use codes: 101-129 residential (except 106, accessory land), 0xx mixed use with a residential part
+function isResidential(p) {
+  const c3 = String(p.USE_CODE || "").replace(/[^0-9]/g, "").slice(0, 3);
+  if (/^1[0-2]\d$/.test(c3) && c3 !== "106") return true;
+  if (/^0\d\d$/.test(c3) && c3.slice(1).includes("1")) return true;
+  return /RESID|SINGLE|FAMILY|CONDO|MOBILE|DWELL|HOUSE|APART|MULTI/.test(String(p.USE_DESC || "").toUpperCase());
+}
+const ringBox = (ring) => ring.reduce((b, [x, y]) => [Math.min(b[0], x), Math.min(b[1], y), Math.max(b[2], x), Math.max(b[3], y)], [Infinity, Infinity, -Infinity, -Infinity]);
+const linesOf = (g) => (!g ? [] : g.type === "LineString" ? [g.coordinates] : g.type === "MultiLineString" ? g.coordinates : []);
+const toLL = (coords) => coords.map(([x, y]) => [+y.toFixed(6), +x.toFixed(6)]);
+
+async function fetchSafeTile(x, y) {
+  const n = 2 ** SAFE.tileZ;
+  const b = { w: x2lng(x, n), e: x2lng(x + 1, n), n: y2lat(y, n), s: y2lat(y + 1, n) };
+  // reach 160 m past the tile edge so zones from just-outside houses and roads still show
+  const padLat = 160 / 111320, padLng = 160 / (111320 * Math.cos(((b.n + b.s) / 2) * toR));
+  const q = { w: b.w - padLng, e: b.e + padLng, s: b.s - padLat, n: b.n + padLat };
+  const [roads, parcels, bldgs] = await Promise.all([
+    pageFeatures(SAFE.roads, q, "SURFACE_TP", 0.00002, 20000, true),
+    pageFeatures(SRC.parcels, q, "USE_CODE,USE_DESC", 0.00002, 20000, true),
+    pageFeatures(SAFE.buildings, q, "AREA_SQ_FT", 0.00001, 20000, true),
+  ]);
+  const data = { t: Date.now(), paved: [], dirt: [], homes: [] };
+  for (const f of roads) {
+    const dirt = [1, 2].includes(Number(f.properties && f.properties.SURFACE_TP)); // earth, gravel
+    for (const line of linesOf(f.geometry)) (dirt ? data.dirt : data.paved).push(toLL(line));
+  }
+  const res = parcels.filter((f) => f.geometry && isResidential(f.properties || {})).map((f) => ({ g: f.geometry, bb: ringBox(polysOf(f.geometry).flat(2)) }));
+  for (const f of bldgs) {
+    for (const poly of polysOf(f.geometry)) {
+      const ring = poly[0];
+      if (!ring || ring.length < 3) continue;
+      const cx = ring.reduce((t, c) => t + c[0], 0) / ring.length, cy = ring.reduce((t, c) => t + c[1], 0) / ring.length;
+      const home = res.some((r) => cx >= r.bb[0] && cx <= r.bb[2] && cy >= r.bb[1] && cy <= r.bb[3] && geomContains(r.g, cx, cy));
+      if (home) data.homes.push(toLL(ring));
+    }
+  }
+  return data;
+}
+function drawSafeTile(key) {
+  const st = safeTiles.get(key);
+  if (!st || st.layers || !st.data) return;
+  const w = safeWeights();
+  const g = L.layerGroup();
+  const line = (pts, renderer) => { const l = L.polyline(pts, { renderer, color: SAFE.color, weight: w.road, opacity: 1, lineCap: "round", lineJoin: "round", interactive: false, smoothFactor: 1 }); l._safe = "road"; g.addLayer(l); };
+  st.data.dirt.forEach((pts) => line(pts, safeRenderers.dirt));
+  st.data.paved.forEach((pts) => line(pts, safeRenderers.main));
+  st.data.homes.forEach((ring) => {
+    const p = L.polygon(ring, { renderer: safeRenderers.main, color: SAFE.color, weight: w.home, opacity: 1, fill: true, fillColor: SAFE.color, fillOpacity: 1, lineJoin: "round", interactive: false });
+    p._safe = "home";
+    g.addLayer(p);
+  });
+  g.addTo(map);
+  st.layers = g;
+}
+function undrawSafeTile(key) {
+  const st = safeTiles.get(key);
+  if (st && st.layers) { map.removeLayer(st.layers); st.layers = null; }
+}
+async function loadSafeTile(x, y) {
+  const key = `${x}:${y}`;
+  if (safeTiles.has(key)) return safeTiles.get(key);
+  if (safeLoading.has(key)) return safeLoading.get(key);
+  const job = (async () => {
+    let data = await DB.get("kv", `safe:${SAFE.tileZ}:${key}`).catch(() => null);
+    const stale = !data || Date.now() - data.t > SAFE.maxAgeDays * 864e5;
+    if (stale && navigator.onLine !== false) {
+      try {
+        data = await fetchSafeTile(x, y);
+        await DB.put("kv", data, `safe:${SAFE.tileZ}:${key}`).catch(() => {});
+      } catch (e) {
+        if (!data && !safeWarned) { safeWarned = true; toast("Couldn’t load safety zones for part of the map. They’ll retry when you move the map.", 4200); }
+      }
+    }
+    safeLoading.delete(key);
+    if (!data) return null;
+    const st = { data, layers: null };
+    safeTiles.set(key, st);
+    return st;
+  })();
+  safeLoading.set(key, job);
+  return job;
+}
+function visibleSafeTiles(pad = 0) {
+  const b = map.getBounds(), n = 2 ** SAFE.tileZ;
+  const x0 = lng2x(b.getWest(), n) - pad, x1 = lng2x(b.getEast(), n) + pad;
+  const y0 = lat2y(b.getNorth(), n) - pad, y1 = lat2y(b.getSouth(), n) + pad;
+  const out = [];
+  for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) out.push([x, y]);
+  return out;
+}
+let safeRefreshing = false;
+async function refreshSafety() {
+  if (!safeRenderers) return;
+  const on = !!prefs.overlays.safety && map.getZoom() >= SAFE.minZoom;
+  ["safeDirt", "safeMain"].forEach((p) => { map.getPane(p).style.display = on ? "" : "none"; });
+  if (!on) return;
+  const want = visibleSafeTiles();
+  const keep = new Set(visibleSafeTiles(1).map(([x, y]) => `${x}:${y}`));
+  for (const key of safeTiles.keys()) if (!keep.has(key)) undrawSafeTile(key);
+  if (safeRefreshing) return;
+  safeRefreshing = true;
+  try {
+    for (const [x, y] of want) {
+      const st = await loadSafeTile(x, y);
+      if (st && prefs.overlays.safety && map.getZoom() >= SAFE.minZoom) drawSafeTile(`${x}:${y}`);
+    }
+  } finally { safeRefreshing = false; }
+}
+function updateSafeWeights() {
+  if (!safeRenderers) return;
+  const w = safeWeights();
+  for (const st of safeTiles.values()) {
+    if (!st.layers) continue;
+    st.layers.eachLayer((l) => l.setStyle({ weight: l._safe === "home" ? w.home : w.road }));
+  }
+}
+const refreshSafetySoon = (() => { let t; return () => { clearTimeout(t); t = setTimeout(refreshSafety, 350); }; })();
+
+// distance from a point to the nearest home and roads, using whatever data is loaded
+function safetyAt(pt) {
+  const n = 2 ** SAFE.tileZ;
+  const st = safeTiles.get(`${lng2x(pt.lng, n)}:${lat2y(pt.lat, n)}`);
+  if (!st || !st.data) return null;
+  const kx = 111320 * Math.cos(pt.lat * toR), ky = 110540;
+  const xy = ([la, ln]) => [(ln - pt.lng) * kx, (la - pt.lat) * ky];
+  const segDist = (a, b) => {
+    const dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy;
+    const t = L2 ? clamp(-(a[0] * dx + a[1] * dy) / L2, 0, 1) : 0;
+    return Math.hypot(a[0] + t * dx, a[1] + t * dy);
+  };
+  const nearestLine = (lines) => {
+    let best = Infinity;
+    for (const ln of lines) for (let i = 1; i < ln.length; i++) best = Math.min(best, segDist(xy(ln[i - 1]), xy(ln[i])));
+    return best;
+  };
+  let home = Infinity;
+  for (const ring of st.data.homes) {
+    const pts = ring.map(xy);
+    if (ringHit(pts, 0, 0)) { home = 0; break; }
+    for (let i = 1; i < pts.length; i++) home = Math.min(home, segDist(pts[i - 1], pts[i]));
+  }
+  return { home, paved: nearestLine(st.data.paved), dirt: nearestLine(st.data.dirt) };
+}
+async function saveSafetyForArea(b, onProgress) {
+  const n = 2 ** SAFE.tileZ;
+  const tiles = [];
+  for (let x = lng2x(b.w, n); x <= lng2x(b.e, n); x++) for (let y = lat2y(b.n, n); y <= lat2y(b.s, n); y++) tiles.push([x, y]);
+  let done = 0, failed = 0;
+  for (const [x, y] of tiles) {
+    const key = `${x}:${y}`;
+    try {
+      const have = await DB.get("kv", `safe:${SAFE.tileZ}:${key}`).catch(() => null);
+      if (!have || Date.now() - have.t > 7 * 864e5) {
+        const data = await fetchSafeTile(x, y);
+        await DB.put("kv", data, `safe:${SAFE.tileZ}:${key}`);
+        undrawSafeTile(key);
+        safeTiles.set(key, { data, layers: null });
+      }
+    } catch (e) { failed++; }
+    onProgress && onProgress(++done, tiles.length);
+  }
+  return failed;
 }
 
 /* ================= layers panel ================= */
@@ -2203,6 +2418,8 @@ async function renderLayers(open) {
       ${ov("parcels", "Property lines", "Visible when zoomed in close")}
       ${ov("lidar", "LiDAR hillshade", "Shows benches, draws, stone walls and old roads")}
       ${ov("labels", "Roads and labels")}
+      ${ov("safety", "Safety zones", "150 ft from roads, 500 ft from homes. Zoom in close to see them")}
+      <div class="legend"><span><i style="background:rgba(224,32,27,.6)"></i>Paved road or home</span><span><i style="background:rgba(224,32,27,.25)"></i>Dirt or gravel road</span></div>
       ${ov("wmz", "Wildlife Management Zones")}
       ${ov("areas", "Outlines of saved areas")}
     </div>
@@ -2518,6 +2735,8 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (pock
   Cloud.init();
   setInterval(() => { maybeSendLive(); renderTeam(); }, 30000);
   drawAreaOutlines();
+  initSafePanes();
+  refreshSafety();
   loadWMZ();
   loadOsDomains();
   setTimeout(() => { if (!wx || Date.now() - wx.fetched > 30 * 60000) refreshWeather(); }, me ? 0 : 4000);
