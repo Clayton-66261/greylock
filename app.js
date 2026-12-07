@@ -305,6 +305,16 @@ map.on("moveend", throttle(() => {
   if (!me) { updateZone(); updateStatus(); }
 }, 1500));
 
+/* ================= native Android shell ================= */
+// Inside the Android app, Capacitor injects window.Capacitor. Its plugins give GPS with the
+// screen off and native networking that Android doesn't throttle in the background.
+const CAP = window.Capacitor && typeof window.Capacitor.isNativePlatform === "function" && window.Capacitor.isNativePlatform() ? window.Capacitor : null;
+const NativeGeo = CAP ? CAP.registerPlugin("BackgroundGeolocation") : null;
+const NativeHttp = CAP ? CAP.registerPlugin("CapacitorHttp") : null;
+const NativeNotify = CAP ? CAP.registerPlugin("LocalNotifications") : null;
+const ANDROID_APK = "https://github.com/Clayton-66261/greylock/releases/download/android/Greylock.apk";
+const IS_ANDROID_APP = !!CAP && typeof CAP.getPlatform === "function" && CAP.getPlatform() === "android";
+
 /* ================= location and compass ================= */
 let me = null, follow = false, firstFix = true, heading = null;
 let meMarker = null, meAcc = null;
@@ -350,6 +360,7 @@ function onPos(p) {
   if (follow) map.panTo([me.lat, me.lng], { animate: true });
   onTrackPoint(me);
   maybeSendLive();
+  if (document.visibilityState === "hidden") chatBackgroundCheck();
   updateGuide();
   if (coneOn) drawConeThrottled();
   slowUpdates();
@@ -363,9 +374,53 @@ function onPosErr(e) {
 }
 let gpsWatch = null;
 function startGPS() {
+  if (NativeGeo) { syncNativeGPS(); return; }
   if (!("geolocation" in navigator) || gpsWatch !== null) return;
   gpsWatch = navigator.geolocation.watchPosition(onPos, onPosErr, { enableHighAccuracy: true, maximumAge: 3000, timeout: 30000 });
 }
+// Android app: a plain watcher while you look at the map; a background watcher (with the
+// required notification) while recording or sharing, so GPS keeps going with the screen off.
+let nativeWatchId = null, nativeMode = null, nativeSyncing = false;
+// "fg" for a plain watcher, otherwise the notification text the background watcher should show
+function nativeWantedMode() {
+  const sharing = share.on && share.groups.length;
+  if (!rec && !sharing) return "fg";
+  return rec && sharing ? "Recording your track and sharing your location" : rec ? "Recording your track" : "Sharing your location with your group";
+}
+function nativePos(loc, err) {
+  if (err) {
+    if (err.code === "NOT_AUTHORIZED") {
+      onPosErr({ code: 1 });
+      if (confirm("Greylock needs permission to use your location. Open settings?")) NativeGeo.openSettings();
+    }
+    return;
+  }
+  if (!loc) return;
+  onPos({ coords: { latitude: loc.latitude, longitude: loc.longitude, accuracy: loc.accuracy, altitude: loc.altitude, heading: loc.bearing, speed: loc.speed }, timestamp: loc.time || Date.now() });
+}
+async function syncNativeGPS() {
+  if (!NativeGeo || nativeSyncing) return;
+  const mode = nativeWantedMode();
+  if (nativeWatchId !== null && mode === nativeMode) return;
+  nativeSyncing = true;
+  try {
+    const bg = mode !== "fg";
+    if (bg && NativeNotify && IS_ANDROID_APP) { try { await NativeNotify.requestPermissions(); } catch (e) { /* notification stays hidden; GPS still runs */ } }
+    const opts = { requestPermissions: true, stale: false, distanceFilter: bg ? 5 : 0 };
+    if (bg) { opts.backgroundTitle = "Greylock"; opts.backgroundMessage = mode; }
+    const old = nativeWatchId;
+    nativeWatchId = await NativeGeo.addWatcher(opts, nativePos);
+    nativeMode = mode;
+    if (old !== null) NativeGeo.removeWatcher({ id: old }).catch(() => {});
+  } catch (e) {
+    toast("Couldn’t start GPS. Check location permission in your phone’s settings.", 4200);
+  } finally {
+    nativeSyncing = false;
+  }
+  // recording or sharing may have changed while the watcher was starting
+  if (nativeWantedMode() !== nativeMode) syncNativeGPS();
+}
+
 map.on("dragstart", () => { if (follow) { follow = false; $("#btnLocate").classList.remove("follow"); } });
 map.on("zoomstart", () => {
   mapZooming = true;
@@ -533,6 +588,7 @@ function cleanupSheet(oldKind, newKind) {
   if (oldKind === "pin" && newKind !== "pin") openPinId = null;
   if (oldKind === "download" && newKind !== "download") clearDownloadBox();
   if (oldKind === "mate" && newKind !== "mate") showMate.uid = null;
+  if (oldKind === "chat" && newKind !== "chat") sheet.classList.remove("chat");
 }
 // drag the grip down to close
 (() => {
@@ -558,10 +614,13 @@ function showTab(tab) {
   if (tab === "regs") return renderRegs(true);
   if (tab === "layers") return renderLayers(true);
   if (tab === "group") return renderGroup(true);
+  if (tab === "search") return renderSearch(true);
+  if (tab === "chat") return openChat();
 }
 
 /* ================= status chips ================= */
 function renderChips() {
+  if (NativeGeo) syncNativeGPS();
   const box = $("#chips");
   let html = "";
   if (navigator.onLine === false) {
@@ -574,7 +633,7 @@ function renderChips() {
   if (rec) {
     html += `<button class="chip" data-act="tab" data-tab="tracks"><span class="dot"></span>Recording ${fmtDist(rec.dist)}, ${fmtClock(Date.now() - rec.start)}</button>`;
   }
-  if (rec || (share.on && share.groups.length)) {
+  if (!NativeGeo && (rec || (share.on && share.groups.length))) {
     html += `<button class="chip" data-act="pocket" aria-label="Pocket mode: black out the screen and keep GPS running"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg>Pocket mode</button>`;
   }
   if (guide) {
@@ -585,6 +644,9 @@ function renderChips() {
       rot = heading != null ? b - heading : b;
     }
     html += `<button class="chip" data-act="stop-guide" aria-label="Stop guiding to ${esc(guide.name)}">${upArrow(rot)}<span>${esc(guide.name)}: ${txt}</span></button>`;
+  }
+  if (searchMark) {
+    html += `<span class="chip chip-split"><button data-act="search-mark-go" aria-label="Show ${esc(searchMark.name)}">${PIN_SVG}<span>${esc(searchMark.name)}</span></button><button class="chip-x" data-act="search-mark-clear" aria-label="Remove this marker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></button></span>`;
   }
   box.innerHTML = html;
 }
@@ -649,12 +711,13 @@ function clearLandMarks() {
   if (landHighlight) { map.removeLayer(landHighlight); landHighlight = null; }
   if (tapMark) { map.removeLayer(tapMark); tapMark = null; }
 }
-async function showLandInfo(latlng) {
+async function showLandInfo(latlng, opts = {}) {
   const seq = ++landSeq;
   const pt = { lat: latlng.lat, lng: latlng.lng };
+  showLandInfo.title = opts.title || "";
   clearLandMarks();
   tapMark = L.circleMarker([pt.lat, pt.lng], { radius: 9, color: "#FF6A13", weight: 3, fill: false, interactive: false }).addTo(map);
-  openSheet("This spot", `<div class="sec"><p class="muted">Looking up owner and land status…</p></div>`, { kind: "land" });
+  openSheet(opts.title || "This spot", `<div class="sec"><p class="muted">Looking up owner and land status…</p></div>`, { kind: "land" });
 
   let parcel = null, os = null, source = "live", failed = false, parcelCount = 0;
   if (navigator.onLine !== false) {
@@ -770,6 +833,7 @@ function renderLand(pt, parcel, os, source, failed, parcelCount) {
       <button class="btn primary" data-act="pin-here" data-lat="${pt.lat}" data-lng="${pt.lng}">${ICON.plus} Pin this spot</button>
       <button class="btn" data-act="guide-here" data-lat="${pt.lat}" data-lng="${pt.lng}">Guide me here</button>
       <a class="btn" href="https://www.google.com/maps/dir/?api=1&destination=${pt.lat},${pt.lng}" target="_blank" rel="noopener">Driving directions</a>
+      ${Cloud.state.group ? `<button class="btn" data-act="land-to-chat" data-lat="${pt.lat}" data-lng="${pt.lng}" data-label="${esc(showLandInfo.title)}">${PIN_SVG} Send to ${esc(Cloud.state.group.name)}</button>` : ""}
     </div>
     <p class="note">${source === "saved" ? "From your saved offline data. " : ""}Assessor lines are approximate and can be off by tens of feet. Confirm boundaries and posting on the ground.</p>
   </div>`;
@@ -780,7 +844,523 @@ function nice(s) {
   if (!s) return "";
   return String(s).toLowerCase()
     .replace(/\b([a-z])([a-z']*)/g, (m, a, b) => (KEEP_UP.has((a + b).toUpperCase()) ? (a + b).toUpperCase() : a.toUpperCase() + b))
-    .replace(/\bMc([a-z])/g, (m, c) => "Mc" + c.toUpperCase());
+    .replace(/\bMc([a-z])/g, (m, c) => "Mc" + c.toUpperCase())
+    .replace(/\b([OD])'([a-z])/g, (m, a, c) => `${a}'${c.toUpperCase()}`);
+}
+
+/* ================= search: coordinates, addresses, places ================= */
+// Coordinates and towns are worked out on the phone, so they work with no signal.
+// Addresses come from MassGIS's statewide 911 address points, places from USGS place
+// names (summits, ponds, streams, villages) and the state's open space list.
+const ADDR_URL = "https://services1.arcgis.com/hGdibHYSPO59RG1h/arcgis/rest/services/MAD_Address_Pts_for_NG911_Address_Finder_Hosted/FeatureServer/1";
+const GNIS_URL = "https://carto.nationalmap.gov/arcgis/rest/services/geonames/MapServer";
+const GNIS_LAYERS = [[5, "landform"], [7, "water"], [6, "stream"], [3, "village"]];
+const WATER_URL = "https://services1.arcgis.com/hGdibHYSPO59RG1h/arcgis/rest/services/1_25_000_USGS_MassDEP_Hydrography/FeatureServer/1";
+const TOWNS = (window.MA_TOWNS || []).map(([name, id, lng, lat, w, s, e, n]) => ({ name, id, up: name.toUpperCase(), lat, lng, b: { w, s, e, n } }));
+const TOWN_BY_ID = new Map(TOWNS.map((t) => [t.id, t]));
+const TOWNS_LONGEST = [...TOWNS].sort((a, b) => b.up.length - a.up.length);
+
+/* coordinates */
+// UTM (WGS84) to latitude/longitude; Massachusetts is in zones 18 and 19
+function utmToLatLng(zone, easting, northing, south) {
+  const a = 6378137, f = 1 / 298.257223563, k0 = 0.9996;
+  const e2 = f * (2 - f), ep2 = e2 / (1 - e2);
+  const x = easting - 500000, y = south ? northing - 10000000 : northing;
+  const mu = y / k0 / (a * (1 - e2 / 4 - (3 * e2 * e2) / 64 - (5 * e2 ** 3) / 256));
+  const e1 = (1 - Math.sqrt(1 - e2)) / (1 + Math.sqrt(1 - e2));
+  const p1 = mu + ((3 * e1) / 2 - (27 * e1 ** 3) / 32) * Math.sin(2 * mu) + ((21 * e1 ** 2) / 16 - (55 * e1 ** 4) / 32) * Math.sin(4 * mu)
+    + ((151 * e1 ** 3) / 96) * Math.sin(6 * mu) + ((1097 * e1 ** 4) / 512) * Math.sin(8 * mu);
+  const sin = Math.sin(p1), cos = Math.cos(p1), tan = Math.tan(p1);
+  const N1 = a / Math.sqrt(1 - e2 * sin * sin), T1 = tan * tan, C1 = ep2 * cos * cos;
+  const R1 = (a * (1 - e2)) / (1 - e2 * sin * sin) ** 1.5, D = x / (N1 * k0);
+  const lat = p1 - ((N1 * tan) / R1) * ((D * D) / 2 - ((5 + 3 * T1 + 10 * C1 - 4 * C1 * C1 - 9 * ep2) * D ** 4) / 24
+    + ((61 + 90 * T1 + 298 * C1 + 45 * T1 * T1 - 252 * ep2 - 3 * C1 * C1) * D ** 6) / 720);
+  const lng = (zone * 6 - 183) * toR + (D - ((1 + 2 * T1 + C1) * D ** 3) / 6 + ((5 - 2 * C1 + 28 * T1 - 3 * C1 * C1 + 8 * ep2 + 24 * T1 * T1) * D ** 5) / 120) / cos;
+  return { lat: lat / toR, lng: lng / toR };
+}
+// one half of a coordinate pair: [degrees, minutes?, seconds?] and an optional N/S/E/W
+function dmsValue(nums, hemi) {
+  if (!nums.length || nums.length > 3) return null;
+  const [d, m = 0, s = 0] = nums.map(Number);
+  if (nums.length > 1 && (m >= 60 || m < 0 || s >= 60 || s < 0 || !Number.isInteger(Math.abs(d)) || (nums.length > 2 && !Number.isInteger(m)))) return null;
+  const neg = /^-/.test(nums[0]) || hemi === "S" || hemi === "W";
+  return { v: (neg ? -1 : 1) * (Math.abs(d) + m / 60 + s / 3600), hemi: hemi || "" };
+}
+// Reads decimal degrees, degrees-minutes, degrees-minutes-seconds, UTM and map links.
+// Returns { lat, lng, note } or null.
+function parseCoords(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return null;
+  const link = s.match(/@(-?\d{1,2}\.\d+),\s*(-?\d{1,3}\.\d+)/) || s.match(/[?&](?:q|query|ll|destination)=(-?\d{1,2}\.\d+)(?:,|%2C)\s*(-?\d{1,3}\.\d+)/i);
+  if (link) s = `${link[1]}, ${link[2]}`;
+  const utm = s.toUpperCase().replace(/,/g, " ").match(/^(?:UTM\s*)?(1[89])\s*([C-HJ-NP-X])?\s+(\d{6}(?:\.\d+)?)\s*(?:M\s*)?E?\s+(\d{7}(?:\.\d+)?)\s*(?:M\s*)?N?$/);
+  if (utm) {
+    const p = utmToLatLng(+utm[1], +utm[3], +utm[4], utm[2] ? utm[2] < "N" : false);
+    return { lat: p.lat, lng: p.lng, note: `UTM zone ${utm[1]}` };
+  }
+  const marked = /[°º˚′'’‘″"”“]|\d\s*(?:deg|d|m)\b/i.test(s);
+  // unit marks become spaces; hemisphere letters stay
+  s = s.replace(/(\d)\s*(?:deg|d)\b/gi, "$1 ").replace(/(\d)\s*m(?![a-z])/g, "$1 ").replace(/[°º˚′'’‘″"”“]/g, " ").toUpperCase();
+  if (/[^0-9NSEW.,;+\-\s]/.test(s)) return null;
+  const toks = s.match(/[NSEW]|[-+]?\d+(?:\.\d+)?|[,;]/g) || [];
+  const nums = toks.filter((t) => /\d/.test(t));
+  if (nums.length < 2 || nums.length > 6) return null;
+  const letters = toks.filter((t) => /^[NSEW]$/.test(t));
+  // two bare whole numbers are more likely part of an address than a position
+  if (!letters.length && !marked && !nums.some((n) => n.includes("."))) return null;
+  let groups = null;
+  const sep = toks.findIndex((t) => t === "," || t === ";");
+  if (letters.length === 2) {
+    const i1 = toks.indexOf(letters[0]), i2 = toks.lastIndexOf(letters[1]);
+    const prefix = /^[NSEW]$/.test(toks[0]);
+    const a = prefix ? toks.slice(0, i2) : toks.slice(0, i1 + 1), b = prefix ? toks.slice(i2) : toks.slice(i1 + 1);
+    groups = [a, b];
+  } else if (letters.length === 0 && sep > 0 && toks.filter((t) => t === "," || t === ";").length === 1) {
+    groups = [toks.slice(0, sep), toks.slice(sep + 1)];
+  } else if (letters.length === 0 && nums.length % 2 === 0) {
+    groups = [nums.slice(0, nums.length / 2), nums.slice(nums.length / 2)];
+  } else return null;
+  const halves = groups.map((g) => dmsValue(g.filter((t) => /\d/.test(t)), (g.find((t) => /^[NSEW]$/.test(t)) || "")));
+  if (halves.some((h) => !h)) return null;
+  let [A, B] = halves, note = "";
+  if (/[EW]/.test(A.hemi) || /[NS]/.test(B.hemi)) [A, B] = [B, A];
+  if (/[EW]/.test(A.hemi) || /[NS]/.test(B.hemi)) return null;
+  let lat = A.v, lng = B.v;
+  // written longitude first, the way some GIS tools do it
+  if (!A.hemi && !B.hemi && Math.abs(lat) > 60 && Math.abs(lat) <= 75 && Math.abs(lng) >= 40 && Math.abs(lng) <= 44) [lat, lng] = [lng, lat];
+  // Massachusetts is west of Greenwich, so a missing minus sign or W is assumed
+  if (!B.hemi && lng > 66 && lng < 75 && lat > 40 && lat < 44) { lng = -lng; note = "West longitude assumed"; }
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  return { lat, lng, note };
+}
+function fmtDMS(p) {
+  const one = (v, pos, neg) => {
+    const a = Math.abs(v), d = Math.floor(a), mf = (a - d) * 60, m = Math.floor(mf), sec = (mf - m) * 60;
+    return `${d}°${pad2(m)}′${sec.toFixed(1).padStart(4, "0")}″${v < 0 ? neg : pos}`;
+  };
+  return `${one(p.lat, "N", "S")} ${one(p.lng, "E", "W")}`;
+}
+
+/* addresses */
+const DIR_WORDS = { N: "NORTH", S: "SOUTH", E: "EAST", W: "WEST", NE: "NORTHEAST", NW: "NORTHWEST", SE: "SOUTHEAST", SW: "SOUTHWEST" };
+const ST_ABBR = { ST: "STREET", STR: "STREET", RD: "ROAD", AVE: "AVENUE", AV: "AVENUE", DR: "DRIVE", LN: "LANE", CT: "COURT", CIR: "CIRCLE",
+  PL: "PLACE", TER: "TERRACE", TERR: "TERRACE", HWY: "HIGHWAY", PKWY: "PARKWAY", BLVD: "BOULEVARD", TPKE: "TURNPIKE", TPK: "TURNPIKE",
+  SQ: "SQUARE", EXT: "EXTENSION", XING: "CROSSING", RTE: "ROUTE", RT: "ROUTE", TRL: "TRAIL", HTS: "HEIGHTS", MTN: "MOUNTAIN", MT: "MOUNT",
+  PT: "POINT", RDG: "RIDGE", LNDG: "LANDING", GRN: "GREEN", BRK: "BROOK", HL: "HILL", ALY: "ALLEY", HOLW: "HOLLOW", VLY: "VALLEY" };
+const STREET_WORDS = new Set(["STREET", "ROAD", "AVENUE", "DRIVE", "LANE", "COURT", "CIRCLE", "PLACE", "TERRACE", "HIGHWAY", "PARKWAY",
+  "BOULEVARD", "TURNPIKE", "SQUARE", "EXTENSION", "CROSSING", "ROUTE", "WAY", "ALLEY", "ROW", "PIKE"]);
+const WEAK_WORDS = new Set([...Object.values(DIR_WORDS), ...STREET_WORDS, "OLD", "NEW", "UPPER", "LOWER", "TRAIL", "HILL", "MOUNTAIN", "BROOK", "POND"]);
+const sqlWord = (w) => w.replace(/[^A-Z0-9'\-]/g, ""); // quotes are doubled once, in sqlIn
+const cleanQuery = (q) => String(q || "").toUpperCase().replace(/[.#()]/g, " ").replace(/&/g, " AND ").replace(/[^A-Z0-9,'\-\s]/g, " ").replace(/\s+/g, " ").trim();
+function findTownSuffix(s) {
+  for (const t of TOWNS_LONGEST) {
+    if (s === t.up) return { town: t, rest: "" };
+    if (s.endsWith(" " + t.up)) return { town: t, rest: s.slice(0, -t.up.length - 1).trim() };
+  }
+  return null;
+}
+function expandStreet(tokens) {
+  return tokens.map((t, i) => {
+    const last = i === tokens.length - 1;
+    if (DIR_WORDS[t] && (i === 0 || last) && tokens.length > 1) return DIR_WORDS[t];
+    if (t === "ST" && i === 0 && tokens.length > 1) return "SAINT";
+    if (t === "MT" && !last) return "MOUNT";
+    if (ST_ABBR[t] && (last || (i === tokens.length - 2 && DIR_WORDS[tokens[i + 1]]))) return ST_ABBR[t];
+    return t;
+  });
+}
+// "464 N Houghton St, Clarksburg, MA 01247" → { num: "464", street: [...], town, core: ["HOUGHTON"] }
+function parseAddress(raw) {
+  let s = cleanQuery(raw);
+  s = s.replace(/\s*,?\s*\b\d{5}(?:-\d{4})?$/, "").replace(/\s*,?\s*\b(?:MA|MASS|MASSACHUSETTS)$/, "").replace(/\s*,?\s*\b(?:USA|US)$/, "");
+  s = s.replace(/\s*,?\s*\b\d{5}(?:-\d{4})?$/, "").replace(/,\s*$/, "").trim();
+  let town = null, street = s;
+  const parts = s.split(",").map((x) => x.trim()).filter(Boolean);
+  if (parts.length > 1) {
+    street = parts[0];
+    const hit = findTownSuffix(parts[parts.length - 1]);
+    if (hit && !hit.rest) town = hit.town;
+    else if (hit && parts.length === 2) town = hit.town; // "Main St, North Adams Center" → North Adams
+  } else {
+    const hit = findTownSuffix(s);
+    if (hit && /[A-Z]/.test(hit.rest.replace(/^\d+[A-Z]?\s*/, ""))) { town = hit.town; street = hit.rest; }
+  }
+  let toks = street.split(/\s+/).filter(Boolean);
+  let num = null;
+  const m = toks.length > 1 && toks[0].match(/^(\d+)(?:-\d+)?[A-Z]?$/);
+  if (m) { num = m[1]; toks = toks.slice(1); }
+  const unit = toks.findIndex((t) => /^(?:UNIT|APT|STE|SUITE|FL|FLOOR)$/.test(t));
+  if (unit > 0) toks = toks.slice(0, unit);
+  const exp = expandStreet(toks);
+  let core = exp.filter((t) => !WEAK_WORDS.has(t) && !/^\d+$/.test(t));
+  if (!core.length) core = exp.filter((t) => !Object.values(DIR_WORDS).includes(t));
+  if (!core.length) core = exp;
+  return { num, street: exp, town, core: core.map(sqlWord).filter(Boolean), streetish: exp.some((t) => STREET_WORDS.has(t)) };
+}
+function townMatches(q) {
+  const s = cleanQuery(q).replace(/,/g, " ").replace(/\s+/g, " ").replace(/\s*\b(?:MA|MASSACHUSETTS)$/, "").trim();
+  if (!s) return [];
+  return TOWNS.filter((t) => t.up === s || t.up.startsWith(s + " ") || (s.length >= 4 && t.up.startsWith(s)) || t.up.split(" ").some((w) => w === s));
+}
+
+/* places */
+const PLACE_ABBR = { MT: "MOUNT", MTN: "MOUNTAIN", PD: "POND", BK: "BROOK", RES: "RESERVOIR", ST: "SAINT", SF: "STATE FOREST", SP: "STATE PARK", R: "RIVER" };
+const PLACE_GENERIC = new Set(["MOUNT", "MOUNTAIN", "HILL", "HILLS", "POND", "LAKE", "BROOK", "RIVER", "STREAM", "STATE", "FOREST", "PARK", "RESERVATION",
+  "WILDLIFE", "MANAGEMENT", "AREA", "WMA", "SANCTUARY", "CONSERVATION", "RESERVOIR", "SWAMP", "MEADOW", "MEADOWS", "FALLS", "THE", "OF", "AND", "AT",
+  "NORTH", "SOUTH", "EAST", "WEST", "GREAT", "LITTLE", "RANGE", "RIDGE", "NOTCH", "WOODS", "FARM", "LAND", "LANDS", "TRAIL", "CENTER", "VILLAGE"]);
+function placeWords(q) {
+  return cleanQuery(q).replace(/,/g, " ").replace(/\s*\b(?:MA|MASSACHUSETTS)$/, "").split(/\s+/).filter(Boolean)
+    .flatMap((w) => (PLACE_ABBR[w] ? PLACE_ABBR[w].split(" ") : [w])).map(sqlWord).filter(Boolean);
+}
+function placePattern(words) {
+  const key = words.filter((w) => !PLACE_GENERIC.has(w));
+  return "%" + (key.length ? key : words).join("%") + "%";
+}
+// how well a result's name fits what was typed; higher is better
+function matchScore(name, words) {
+  const nw = String(name || "").toUpperCase().split(/[^A-Z0-9']+/).filter(Boolean);
+  if (!nw.length || !words.length) return 0;
+  if (nw.join(" ") === words.join(" ")) return 100;
+  let score = 0;
+  for (const w of words) {
+    if (nw.includes(w)) score += PLACE_GENERIC.has(w) || WEAK_WORDS.has(w) ? 6 : 12;
+    else if (nw.some((x) => x.startsWith(w) || w.startsWith(x))) score += 4;
+    else score -= PLACE_GENERIC.has(w) ? 2 : 8;
+  }
+  score -= nw.filter((x) => !words.includes(x)).length * 2;
+  if (nw[0] === words[0]) score += 3;
+  return score;
+}
+
+/* lookups */
+function arcQuery(base, params, ms = 15000) {
+  const q = new URLSearchParams({ outSR: "4326", f: "json", ...params });
+  return getJSON(`${base}/query?${q}`, ms);
+}
+const sqlIn = (s) => `'${String(s).replace(/'/g, "''")}'`;
+const addrName = (full) => nice(String(full || "").split(",")[0]);
+const refPoint = () => (me ? { lat: me.lat, lng: me.lng } : map.getCenter());
+async function searchAddresses(a) {
+  const core = a.core.join("%");
+  if (!core) return [];
+  const out = [];
+  if (a.num) {
+    let where = `FULL_ADDRESS LIKE ${sqlIn(`${a.num} %${core}%`)}`;
+    if (a.town) where += ` AND COMMUNITY = ${sqlIn(a.town.up)}`;
+    const j = await arcQuery(ADDR_URL, { where, outFields: "FULL_ADDRESS,STREET_NAME,COMMUNITY,ADDRESS_NUMBER", resultRecordCount: "60", returnGeometry: "true" }, 20000);
+    const seen = new Set();
+    for (const f of j.features || []) {
+      const at = f.attributes, g = f.geometry;
+      if (!g || at.ADDRESS_NUMBER !== a.num) continue;
+      const key = `${at.ADDRESS_NUMBER} ${at.STREET_NAME} ${at.COMMUNITY}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ kind: "address", name: addrName(`${at.ADDRESS_NUMBER} ${at.STREET_NAME}`), sub: nice(at.COMMUNITY), lat: g.y, lng: g.x, zoom: 18,
+        score: matchScore(at.STREET_NAME, a.street) + (a.town ? 20 : 0) });
+    }
+    if (out.length) return out;
+  }
+  // a street, or an address the 911 list doesn't have: find the street itself. Names that
+  // start with what was typed are quick to look up; "contains" is slower, so it comes second.
+  const dirs = new Set(Object.values(DIR_WORDS).concat("OLD"));
+  const base = a.street.filter((t, i) => !(i === 0 && dirs.has(t)));
+  const stem = (base.length > 1 && STREET_WORDS.has(base[base.length - 1]) ? base.slice(0, -1) : base).map(sqlWord).filter(Boolean).join(" ");
+  const inTown = a.town ? `COMMUNITY = ${sqlIn(a.town.up)} AND ` : "";
+  const wheres = [];
+  if (stem) wheres.push(inTown + "(" + ["", "NORTH ", "SOUTH ", "EAST ", "WEST ", "OLD "].map((p) => `STREET_NAME LIKE ${sqlIn(p + stem + "%")}`).join(" OR ") + ")");
+  if (a.town) wheres.push(inTown + `STREET_NAME LIKE ${sqlIn(`%${core}%`)}`);
+  let j = { features: [] };
+  for (const where of wheres) {
+    j = await arcQuery(ADDR_URL, { where, outFields: "STREET_NAME,COMMUNITY", resultRecordCount: "400", returnGeometry: "true" }, 20000);
+    if ((j.features || []).length) break;
+  }
+  const streets = new Map();
+  for (const f of j.features || []) {
+    if (!f.geometry) continue;
+    const k = `${f.attributes.STREET_NAME}|${f.attributes.COMMUNITY}`;
+    if (!streets.has(k)) streets.set(k, { name: f.attributes.STREET_NAME, town: f.attributes.COMMUNITY, pts: [] });
+    streets.get(k).pts.push({ lat: f.geometry.y, lng: f.geometry.x });
+  }
+  for (const st of streets.values()) {
+    const mid = { lat: st.pts.reduce((t, p) => t + p.lat, 0) / st.pts.length, lng: st.pts.reduce((t, p) => t + p.lng, 0) / st.pts.length };
+    const rep = st.pts.reduce((best, p) => (distM(p, mid) < distM(best, mid) ? p : best), st.pts[0]);
+    const lats = st.pts.map((p) => p.lat), lngs = st.pts.map((p) => p.lng);
+    out.push({ kind: "street", name: nice(st.name), sub: `${a.num ? `No ${a.num} listed. ` : ""}Street in ${nice(st.town)}`, lat: rep.lat, lng: rep.lng, zoom: 16,
+      bbox: { s: Math.min(...lats), w: Math.min(...lngs), n: Math.max(...lats), e: Math.max(...lngs) },
+      score: matchScore(st.name, a.street) + (a.town ? 10 : 0) });
+  }
+  return out;
+}
+async function searchZip(zip) {
+  const j = await arcQuery(ADDR_URL, { where: `POSTAL_CODE = ${sqlIn(zip)}`, outFields: "COMMUNITY", resultRecordCount: "2000", returnGeometry: "true" }, 20000);
+  const pts = (j.features || []).filter((f) => f.geometry).map((f) => ({ lat: f.geometry.y, lng: f.geometry.x, town: f.attributes.COMMUNITY }));
+  if (!pts.length) return [];
+  const lats = pts.map((p) => p.lat).sort((x, y) => x - y), lngs = pts.map((p) => p.lng).sort((x, y) => x - y);
+  const q = (arr, f) => arr[Math.min(arr.length - 1, Math.floor(arr.length * f))];
+  const towns = [...new Set(pts.map((p) => nice(p.town)))].slice(0, 3).join(", ");
+  return [{ kind: "town", name: `ZIP ${zip}`, sub: towns, lat: q(lats, 0.5), lng: q(lngs, 0.5), zoom: 13,
+    bbox: { s: q(lats, 0.02), w: q(lngs, 0.02), n: q(lats, 0.98), e: q(lngs, 0.98) }, score: 100 }];
+}
+const GNIS_KIND = { landform: "mountain", water: "water", stream: "water", village: "village" };
+async function searchGnis(words) {
+  const where = `state_alpha = 'MA' AND UPPER(gaz_name) LIKE ${sqlIn(placePattern(words))}`;
+  const lists = await Promise.allSettled(GNIS_LAYERS.map(([id, kind]) =>
+    arcQuery(`${GNIS_URL}/${id}`, { where, outFields: "gaz_id,gaz_name,gaz_featureclass,county_name", resultRecordCount: "25", returnGeometry: "true" }, 12000)
+      .then((j) => (j.features || []).map((f) => ({ f, kind })))));
+  const out = [], seen = new Set();
+  for (const r of lists) {
+    if (r.status !== "fulfilled") continue;
+    for (const { f, kind } of r.value) {
+      const g = f.geometry || {}, pt = g.points ? g.points[0] : g.x != null ? [g.x, g.y] : null;
+      if (!pt) continue;
+      const a = f.attributes, cls = a.gaz_featureclass || "";
+      // features that cross county lines come back once per county
+      if (a.gaz_id != null && seen.has(`${kind}:${a.gaz_id}`)) continue;
+      seen.add(`${kind}:${a.gaz_id}`);
+      out.push({ kind: GNIS_KIND[kind], name: a.gaz_name, sub: [kind === "stream" ? "Stream (where it ends)" : cls, a.county_name ? `${a.county_name} County` : ""].filter(Boolean).join(", "),
+        lat: pt[1], lng: pt[0], zoom: kind === "village" ? 15 : 16, score: matchScore(a.gaz_name, words) });
+    }
+  }
+  return out;
+}
+// the nearest town whose outline box holds the point; good enough for a label
+function townNear(pt) {
+  let best = null, bd = Infinity;
+  for (const t of TOWNS) {
+    if (!inBounds(pt, t.b)) continue;
+    const d = distM(pt, t);
+    if (d < bd) { bd = d; best = t; }
+  }
+  return best;
+}
+// named lakes, ponds and reservoirs from MassGIS hydrography (USGS place names miss many)
+async function searchWater(words) {
+  const j = await arcQuery(WATER_URL, { where: `UPPER(NAME) LIKE ${sqlIn(placePattern(words))}`, outFields: "NAME,Shape__Area", returnGeometry: "false", returnCentroid: "true", resultRecordCount: "60" }, 15000);
+  const out = [];
+  for (const f of j.features || []) {
+    const c = f.centroid, raw = (f.attributes || {}).NAME;
+    if (!c || !raw) continue;
+    const basin = { N: "north", S: "south", M: "middle", E: "east", W: "west" }[(raw.match(/\[([NSMEW])\.?\s*B\.?\]/i) || [])[1]];
+    const name = raw.replace(/\s*\[[^\]]*\]/g, "").trim() + (basin ? ` (${basin} basin)` : "");
+    const pt = { lat: c.y, lng: c.x, area: +f.attributes.Shape__Area || 0 };
+    // a lake drawn in several pieces: keep the biggest
+    const dup = out.find((r) => r.name === name && distM(r, pt) < 3000);
+    if (dup) { if (pt.area > dup.area) Object.assign(dup, pt); continue; }
+    const t = townNear(pt);
+    out.push({ kind: "water", name, sub: `Pond or lake${t ? `, ${t.name}` : ""}`, ...pt, zoom: 15, score: matchScore(name, words) });
+  }
+  return out;
+}
+const OS_SEARCH_FIELDS = "SITE_NAME,PUB_ACCESS,GIS_ACRES,OWNER_TYPE,FEESYM,MANAGR_ABRV";
+async function searchOpenSpace(words) {
+  const like = `LIKE ${sqlIn(placePattern(words))}`;
+  const params = { returnGeometry: "true", maxAllowableOffset: "0.0003", geometryPrecision: "5", resultRecordCount: "120", f: "geojson" };
+  // if the server turns down a field or the UPPER() call, ask again more plainly
+  const tries = [[`UPPER(SITE_NAME) ${like}`, OS_SEARCH_FIELDS + ",TOWN_ID"], [`UPPER(SITE_NAME) ${like}`, OS_SEARCH_FIELDS], [`SITE_NAME ${like}`, OS_SEARCH_FIELDS]];
+  let j, lastErr;
+  for (const [where, outFields] of tries) {
+    try { j = await arcQuery(SRC.openspaceFS, { ...params, where, outFields }, 15000); break; } catch (e) { lastErr = e; if (/abort|HTTP 5|fetch/i.test(e.message || "")) break; }
+  }
+  if (!j) throw lastErr || new Error("open space search failed");
+  const groups = new Map();
+  for (const f of j.features || []) {
+    const p = f.properties || {};
+    if (!p.SITE_NAME || !f.geometry) continue;
+    const k = String(p.SITE_NAME).toUpperCase();
+    if (!groups.has(k)) groups.set(k, { p, feats: [], towns: new Set(), acres: 0 });
+    const g = groups.get(k);
+    g.feats.push(f);
+    if (p.TOWN_ID && TOWN_BY_ID.get(+p.TOWN_ID)) g.towns.add(TOWN_BY_ID.get(+p.TOWN_ID).name);
+    g.acres += +p.GIS_ACRES || 0;
+  }
+  const out = [];
+  for (const g of groups.values()) {
+    let s = 90, w = 180, n = -90, e = -180, big = null, bigA = -1;
+    for (const f of g.feats) {
+      for (const poly of polysOf(f.geometry)) {
+        for (const [x, y] of poly[0] || []) { if (y < s) s = y; if (y > n) n = y; if (x < w) w = x; if (x > e) e = x; }
+        const ar = ringArea(poly[0]);
+        if (ar > bigA) { bigA = ar; big = poly[0]; }
+      }
+    }
+    if (!big) continue;
+    const c = ringCentroid(big);
+    const owner = decode("OWNER_TYPE", g.p.OWNER_TYPE);
+    const bits = [owner && owner !== "Unknown" ? `${owner} land` : "Open space", [...g.towns].slice(0, 2).join(", "), g.acres ? `${Math.round(g.acres).toLocaleString()} ac` : ""];
+    out.push({ kind: "land", name: nice(g.p.SITE_NAME), sub: bits.filter(Boolean).join(", "), lat: c.lat, lng: c.lng, zoom: 15,
+      bbox: { s, w, n, e }, geo: { type: "FeatureCollection", features: g.feats.map((f) => ({ type: "Feature", properties: {}, geometry: f.geometry })) },
+      score: matchScore(g.p.SITE_NAME, words) + 2 });
+  }
+  return out;
+}
+function ringCentroid(ring) {
+  let a = 0, x = 0, y = 0;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const c = ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+    a += c; x += (ring[j][0] + ring[i][0]) * c; y += (ring[j][1] + ring[i][1]) * c;
+  }
+  if (!a) return { lat: ring[0][1], lng: ring[0][0] };
+  const p = { lng: x / (3 * a), lat: y / (3 * a) };
+  return ringHit(ring, p.lng, p.lat) ? p : { lat: ring[Math.floor(ring.length / 2)][1], lng: ring[Math.floor(ring.length / 2)][0] };
+}
+function townResults(q) {
+  const words = placeWords(q);
+  return townMatches(q).map((t) => ({ kind: "town", name: t.name, sub: "Town", lat: t.lat, lng: t.lng, zoom: 13, bbox: t.b, score: matchScore(t.name, words) + 5 }));
+}
+const MAP_LIMITS = { s: 40.4, w: -75.6, n: 44.2, e: -68.4 };
+// Returns { results, note, failed }
+async function runSearch(raw) {
+  const q = String(raw || "").trim();
+  if (!q) return { results: [] };
+  const c = parseCoords(q);
+  if (c) {
+    if (!inBounds(c, MAP_LIMITS)) return { results: [], note: `${c.lat.toFixed(5)}, ${c.lng.toFixed(5)} is outside the area this map covers.` };
+    return { results: [{ kind: "coord", name: fmtCoord(c), sub: [fmtDMS(c), c.note].filter(Boolean).join(". "), lat: c.lat, lng: c.lng, zoom: 17, score: 100 }] };
+  }
+  const offline = navigator.onLine === false;
+  const zip = q.match(/^\s*(\d{5})\s*$/);
+  if (zip) {
+    if (offline) return { results: [], failed: true };
+    return { results: await searchZip(zip[1]) };
+  }
+  const a = parseAddress(q);
+  const towns = a.num ? [] : townResults(q);
+  if (offline) return { results: towns, failed: true };
+  const words = placeWords(q);
+  const jobs = [];
+  if (a.num || a.streetish) jobs.push(searchAddresses(a));
+  if (!a.num) jobs.push(searchGnis(words), searchOpenSpace(words), searchWater(words));
+  const settled = await Promise.allSettled(jobs);
+  const results = [];
+  let failed = false;
+  // the same place from two sources (a pond in both place-name lists) shows once
+  for (const r of [...towns, ...settled.flatMap((x) => (x.status === "fulfilled" ? x.value : ((failed = true), [])))]) {
+    const twin = results.find((x) => x.name.toUpperCase() === r.name.toUpperCase() && distM(x, r) < 2500);
+    if (!twin) results.push(r);
+    else if (r.score > twin.score) Object.assign(twin, r);
+  }
+  const ref = refPoint();
+  for (const r of results) r.dist = distM(ref, r);
+  // best matches first, the closest first among equals; weak matches only when nothing fits well
+  const kept = results.some((r) => r.score > 0) ? results.filter((r) => r.score > 0) : results;
+  kept.sort((x, y) => y.score - x.score || x.dist - y.dist);
+  return { results: kept.slice(0, 15), failed: failed && !kept.length };
+}
+
+/* -- search UI -- */
+const SEARCH_ICON = {
+  coord: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="6.5"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>`,
+  address: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M4 11l8-7 8 7v9H4z"/><path d="M10 20v-5h4v5"/></svg>`,
+  street: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M7 3L4 21M17 3l3 18M12 4v3M12 11v3M12 18v3"/></svg>`,
+  town: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 21h18M5 21V10l5-4 5 4v11M15 21v-8h4v8"/></svg>`,
+  village: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 21h18M6 21v-8l4-3 4 3v8"/><path d="M14 21v-6l4-3 3 2v7"/></svg>`,
+  land: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l6 9h-3l4 6H5l4-6H6z"/><path d="M12 18v3"/></svg>`,
+  mountain: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M2 20l7-12 4 6 3-4 6 10z"/></svg>`,
+  water: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 9c2.5-2 4.5-2 7 0s4.5 2 7 0M3 14c2.5-2 4.5-2 7 0s4.5 2 7 0M3 19c2.5-2 4.5-2 7 0s4.5 2 7 0"/></svg>`,
+  recent: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>`,
+};
+const SEARCH_COLOR = { coord: "#4B5B51", address: "#A4472E", street: "#6B5B3E", town: "#2C6E99", village: "#2C6E99", land: "#2F7D45", mountain: "#7A5C2E", water: "#2C6E99" };
+const RECENT_KEY = "greylock.recentSearches";
+const search = { q: "", results: null, busy: false, note: "", seq: 0 };
+const recentSearches = () => { try { return JSON.parse(localStorage.getItem(RECENT_KEY) || "[]"); } catch (e) { return []; } };
+function rememberSearch(r) {
+  const keep = { kind: r.kind, name: r.name, sub: r.sub, lat: r.lat, lng: r.lng, zoom: r.zoom, bbox: r.bbox || null };
+  const list = [keep, ...recentSearches().filter((x) => !(x.name === r.name && Math.abs(x.lat - r.lat) < 1e-5))].slice(0, 8);
+  try { localStorage.setItem(RECENT_KEY, JSON.stringify(list)); } catch (e) { /* full */ }
+}
+function searchItem(r, i, recent) {
+  const d = me ? `${fmtDist(distM(me, r))} ${dir16(bearingDeg(me, r))}` : "";
+  return `<li><button class="item" data-act="search-pick" data-i="${i}"${recent ? ` data-recent="1"` : ""}>
+    <span class="ti" style="background:${recent ? "var(--ink-2)" : SEARCH_COLOR[r.kind] || "#4B5B51"}">${recent ? SEARCH_ICON.recent : SEARCH_ICON[r.kind] || SEARCH_ICON.coord}</span>
+    <span class="meta"><b>${esc(r.name)}</b><small>${esc(r.sub || "")}</small></span>${d ? `<span class="end small">${esc(d)}</span>` : ""}</button></li>`;
+}
+function searchResultsHtml() {
+  if (search.busy) return `<p class="muted">Searching…</p>`;
+  if (search.results === null) {
+    const recent = recentSearches();
+    return (recent.length ? `<h3 class="sr-h">Recent</h3><ul class="list">${recent.map((r, i) => searchItem(r, i, true)).join("")}</ul>
+        <div class="actions" style="margin-top:4px"><button class="btn" data-act="search-clear-recent">Clear recent</button></div>` : "")
+      + `<p class="note">Try an address (<i>464 N Houghton St, Clarksburg</i>), a place (<i>Mount Greylock</i>, <i>Savoy State Forest</i>), a town, or coordinates in any common format: <i>42.6372, -73.1659</i>, <i>42°38′14″N 73°09′57″W</i>, <i>N42 38.230 W73 09.957</i>, or UTM <i>18T 650370 4722156</i>.</p>`;
+  }
+  let html = "";
+  if (search.note) html += `<div class="warn" style="margin-top:0">${esc(search.note)}</div>`;
+  if (!search.results.length && !search.note) html += `<p class="empty">Nothing found for “${esc(search.q)}”. Check the spelling, or add the town.</p>`;
+  if (search.results.length) html += `<ul class="list">${search.results.map((r, i) => searchItem(r, i, false)).join("")}</ul>`;
+  return html;
+}
+const SEARCH_ICON_BTN = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg>`;
+function renderSearch(open) {
+  if (open || sheetKind !== "search") {
+    openSheet("Search", `<form class="search-row" id="searchForm" role="search" autocomplete="off">
+        <input class="input grow" id="searchInput" type="search" enterkeyhint="search" autocapitalize="words" spellcheck="false" placeholder="Address, place or coordinates" aria-label="Search for an address, place or coordinates" value="${esc(search.q)}">
+        <button class="btn primary" type="submit" aria-label="Search">${SEARCH_ICON_BTN}</button></form>
+      <div id="searchResults" aria-live="polite">${searchResultsHtml()}</div>`, { kind: "search", tall: true });
+    // focusing during the tap lets phones raise the keyboard
+    const input = $("#searchInput");
+    if (input && !search.q) { try { input.focus({ preventScroll: true }); } catch (e) { input.focus(); } }
+  } else {
+    const box = $("#searchResults");
+    if (box) box.innerHTML = searchResultsHtml();
+  }
+}
+async function doSearch(q) {
+  q = String(q || "").trim();
+  search.q = q;
+  if (!q) { search.results = null; search.note = ""; return renderSearch(); }
+  const seq = ++search.seq;
+  search.busy = true; search.note = "";
+  renderSearch();
+  let res;
+  try { res = await runSearch(q); }
+  catch (e) { res = { results: [], failed: true }; }
+  if (seq !== search.seq) return;
+  search.busy = false;
+  search.results = res.results;
+  search.note = res.note || (res.failed ? (navigator.onLine === false
+    ? "No signal. Coordinates, town names and recent searches still work."
+    : "Couldn’t reach the address and place servers. Try again in a moment.") : "");
+  if (sheetKind === "search") renderSearch();
+  // coordinates have one answer: go straight there
+  if (res.results.length === 1 && res.results[0].kind === "coord" && sheetKind === "search") pickSearch(res.results[0]);
+}
+document.addEventListener("submit", (e) => {
+  if (e.target.id !== "searchForm") return;
+  e.preventDefault();
+  const i = $("#searchInput");
+  if (i) i.blur();
+  doSearch(i ? i.value : "");
+});
+
+/* the marker for whatever you searched last */
+let searchMark = null;
+function setSearchMark(r) {
+  clearSearchMark(true);
+  const icon = L.divIcon({ className: "", html: `<div class="smark"><i></i><b>${esc(r.name)}</b></div>`, iconSize: [26, 26], iconAnchor: [13, 13] });
+  const marker = L.marker([r.lat, r.lng], { icon, zIndexOffset: 900, keyboard: false }).addTo(map);
+  marker.on("click", () => { if (!measureTap(marker.getLatLng())) showLandInfo(L.latLng(r.lat, r.lng), { title: r.name }); });
+  const shape = r.geo ? L.geoJSON(r.geo, { interactive: false, style: { color: "#FF6A13", weight: 3, dashArray: "7 6", fill: false } }).addTo(map) : null;
+  searchMark = { ...r, geo: null, marker, shape };
+  renderChips();
+}
+function clearSearchMark(quiet) {
+  if (!searchMark) return;
+  map.removeLayer(searchMark.marker);
+  if (searchMark.shape) map.removeLayer(searchMark.shape);
+  searchMark = null;
+  if (!quiet) renderChips();
+}
+const AREA_KINDS = new Set(["town", "land", "street"]);
+function flyTo(r) {
+  if (r.bbox && AREA_KINDS.has(r.kind)) {
+    const b = r.bbox;
+    map.fitBounds([[b.s, b.w], [b.n, b.e]], { maxZoom: r.kind === "street" ? 17 : r.zoom || 16, padding: [40, 40] });
+  } else map.setView([r.lat, r.lng], r.zoom || 16);
+}
+function pickSearch(r) {
+  rememberSearch(r);
+  setSearchMark(r);
+  if (AREA_KINDS.has(r.kind)) { closeSheet(); flyTo(r); toast(r.name); }
+  else { flyTo(r); showLandInfo(L.latLng(r.lat, r.lng), { title: r.name }); }
 }
 
 /* ================= accounts and group sync (Firebase) ================= */
@@ -792,7 +1372,7 @@ const Cloud = (() => {
   const state = { enabled, ready: !enabled, user: null, profile: null, group: null, groupPins: [], myPins: [], live: [], error: null };
   const subs = {};
   const handlers = new Set();
-  const emit = (what) => handlers.forEach((h) => { try { h(what); } catch (e) { console.error(e); } });
+  const emit = (what, data) => handlers.forEach((h) => { try { h(what, data); } catch (e) { console.error(e); } });
   const unsub = (...keys) => keys.forEach((k) => { if (subs[k]) { subs[k](); subs[k] = null; } });
   const uidNow = () => state.user && state.user.uid;
   const myName = () => (state.profile && state.profile.name) || (state.user && state.user.displayName) || "Hunter";
@@ -821,7 +1401,9 @@ const Cloud = (() => {
   function onUser(u) {
     unsub("user", "gpins", "mpins", "live");
     groupSubs.forEach((f) => f()); groupSubs.clear();
+    chatSubs.forEach((f) => f()); chatSubs.clear();
     state.groups = new Map();
+    state.chat = new Map();
     activeId = null;
     Object.assign(state, { user: u, profile: null, group: null, groupPins: [], myPins: [], live: [], ready: true });
     emit("auth"); emit("pins"); emit("live");
@@ -853,9 +1435,10 @@ const Cloud = (() => {
         if (gid === activeId) state.group = g;
         emit("auth");
       }, () => dropGroup(gid)));
+      watchChat(gid);
     }
     for (const [gid, f] of groupSubs) {
-      if (!ids.includes(gid)) { f(); groupSubs.delete(gid); state.groups.delete(gid); }
+      if (!ids.includes(gid)) { f(); groupSubs.delete(gid); state.groups.delete(gid); unwatchChat(gid); }
     }
     const active = ids.includes(wantActive) ? wantActive : ids[0] || null;
     if (active !== activeId) attachActive(active);
@@ -868,6 +1451,7 @@ const Cloud = (() => {
     if (f) f();
     groupSubs.delete(gid);
     state.groups.delete(gid);
+    unwatchChat(gid);
     const rest = idsOf(state.profile).filter((x) => x !== gid);
     F.setDoc(F.doc(db, "users", uidNow()), { groupIds: F.arrayRemove(gid), ...(activeId === gid ? { activeGroupId: rest[0] || null } : {}) }, { merge: true }).catch(() => {});
     if (activeId === gid) attachActive(rest[0] || null);
@@ -962,6 +1546,10 @@ const Cloud = (() => {
       // nobody's last location should linger in a deleted group
       const live = await getDocsSmart(F.collection(db, "groups", gid, "live")).catch(() => null);
       for (const d of live ? live.docs : []) await F.deleteDoc(d.ref).catch(() => {});
+      // the chat goes with the group (restoring brings back pins, not messages)
+      const chat = await getDocsSmart(chatCol(gid)).catch(() => null);
+      const docs = chat ? chat.docs : [];
+      for (let i = 0; i < docs.length; i += 50) await Promise.all(docs.slice(i, i + 50).map((d) => F.deleteDoc(d.ref).catch(() => {})));
       await F.deleteDoc(F.doc(db, "groups", gid));
     } else {
       await F.deleteDoc(F.doc(db, "groups", gid, "live", uid)).catch(() => {});
@@ -992,11 +1580,49 @@ const Cloud = (() => {
   const setLocked = (locked) => F.updateDoc(F.doc(db, "groups", activeId), { locked });
 
   /* live location: writes are queued by Firestore when there's no signal, so never await them in the GPS path */
+  // Android throttles the web view's network after a few minutes in the background, so the
+  // Android app sends background updates through native HTTP using your sign-in token.
+  // Firestore's security rules apply to these requests exactly as they do to the app's own.
+  let restToken = null;
+  function primeToken() {
+    const u = auth && auth.currentUser;
+    if (!u || !NativeHttp) return;
+    u.getIdTokenResult().then((r) => { restToken = { id: r.token, exp: Date.parse(r.expirationTime) }; }).catch(() => {});
+  }
+  async function nativeToken() {
+    if (restToken && restToken.exp - Date.now() > 120e3) return restToken.id;
+    const u = auth.currentUser;
+    if (!u) throw new Error("signed out");
+    const res = await NativeHttp.request({
+      url: `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(cfg.apiKey)}`, method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" }, data: { grant_type: "refresh_token", refresh_token: u.refreshToken },
+    });
+    const d = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+    if (res.status !== 200 || !d || !d.id_token) throw new Error("couldn’t refresh sign-in");
+    restToken = { id: d.id_token, exp: Date.now() + (Number(d.expires_in) || 3600) * 1000 };
+    return restToken.id;
+  }
+  async function sendLiveNative(body, gids) {
+    const token = await nativeToken();
+    const fields = {
+      name: { stringValue: body.name }, lat: { doubleValue: body.lat }, lng: { doubleValue: body.lng },
+      acc: { integerValue: String(body.acc) }, heading: body.heading == null ? { nullValue: null } : { integerValue: String(body.heading) },
+      sharing: { booleanValue: true }, ct: { integerValue: String(body.ct) },
+    };
+    return Promise.all(gids.map((g) => NativeHttp.request({
+      url: `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents/groups/${g}/live/${uidNow()}`,
+      method: "PATCH", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, data: { fields },
+    })));
+  }
   function sendLive(p, hdg, gids) {
     if (!uidNow()) return Promise.resolve();
     const body = { name: myName(), lat: +p.lat.toFixed(6), lng: +p.lng.toFixed(6), acc: Math.round(p.acc || 0),
       heading: hdg == null ? null : Math.round(hdg), sharing: true, ct: Date.now(), t: F.serverTimestamp() };
     const mine = idsOf(state.profile);
+    if (NativeHttp && document.visibilityState === "hidden") {
+      const targets = (gids || []).filter((g) => mine.includes(g));
+      return sendLiveNative(body, targets).catch(() => Promise.all(targets.map((g) => F.setDoc(F.doc(db, "groups", g, "live", uidNow()), body))));
+    }
     return Promise.all((gids || []).filter((g) => mine.includes(g)).map((g) => F.setDoc(F.doc(db, "groups", g, "live", uidNow()), body)));
   }
   function stopLive(gids) {
@@ -1004,6 +1630,93 @@ const Cloud = (() => {
     const body = { name: myName(), sharing: false, ct: Date.now(), t: F.serverTimestamp() };
     const mine = idsOf(state.profile);
     return Promise.all((gids || []).filter((g) => mine.includes(g)).map((g) => F.setDoc(F.doc(db, "groups", g, "live", uidNow()), body, { merge: true })));
+  }
+
+  /* chat: each group's latest messages stay live; older ones load when you scroll back */
+  const CHAT_LIVE = 40, CHAT_PAGE = 40;
+  const chatSubs = new Map();
+  state.chat = new Map();
+  const chatCol = (gid) => F.collection(db, "groups", gid, "chat");
+  const chatDoc = (d) => ({ ...d.data(), id: d.id, pending: !!(d.metadata && d.metadata.hasPendingWrites) });
+  function watchChat(gid) {
+    if (chatSubs.has(gid)) return;
+    const box = { msgs: [], older: [], done: false, loaded: false };
+    state.chat.set(gid, box);
+    chatSubs.set(gid, F.onSnapshot(F.query(chatCol(gid), F.orderBy("ct"), F.limitToLast(CHAT_LIVE)), { includeMetadataChanges: true }, (snap) => {
+      const before = box.msgs;
+      const next = snap.docs.map(chatDoc);
+      const ids = new Set(next.map((m) => m.id)), oldest = next.length ? next[0].ct : Infinity;
+      // messages pushed out of a full live window by newer ones move to the older list;
+      // anything else that disappears was deleted
+      const dropped = next.length < CHAT_LIVE ? [] : before.filter((m) => !ids.has(m.id) && m.ct < oldest && !m.pending);
+      if (dropped.length) box.older = [...box.older.filter((m) => !ids.has(m.id)), ...dropped].sort((a, b) => a.ct - b.ct);
+      const known = new Set(before.map((m) => m.id));
+      const fresh = box.loaded ? next.filter((m) => !known.has(m.id)) : [];
+      box.msgs = next;
+      box.loaded = true;
+      if (!(snap.metadata && snap.metadata.fromCache)) box.synced = true;
+      if (next.length < CHAT_LIVE && !box.older.length) box.done = true;
+      emit("chat", { gid, fresh });
+    }, () => {}));
+  }
+  function unwatchChat(gid) {
+    const f = chatSubs.get(gid);
+    if (f) f();
+    chatSubs.delete(gid);
+    state.chat.delete(gid);
+  }
+  async function loadEarlier(gid) {
+    const box = state.chat.get(gid);
+    if (!box || box.done) return 0;
+    const first = box.older[0] || box.msgs[0];
+    if (!first) { box.done = true; return 0; }
+    const snap = await getDocsSmart(F.query(chatCol(gid), F.orderBy("ct"), F.endBefore(first.ct), F.limitToLast(CHAT_PAGE)));
+    const got = snap.docs.map(chatDoc);
+    const have = new Set([...box.older, ...box.msgs].map((m) => m.id));
+    box.older = [...got.filter((m) => !have.has(m.id)), ...box.older];
+    if (got.length < CHAT_PAGE) box.done = true;
+    emit("chat", { gid, fresh: [] });
+    return got.length;
+  }
+  // writes queue up with no signal and go out when it comes back
+  function sendChat(gid, { text, spot }) {
+    const ref = F.doc(chatCol(gid));
+    const data = { uid: uidNow(), name: myName(), text: String(text || "").slice(0, 1000), ct: Date.now(), at: F.serverTimestamp() };
+    if (spot) data.spot = { lat: +(+spot.lat).toFixed(6), lng: +(+spot.lng).toFixed(6), ...(spot.acc ? { acc: Math.round(spot.acc) } : {}), ...(spot.label ? { label: String(spot.label).slice(0, 80) } : {}) };
+    return F.setDoc(ref, data);
+  }
+  function deleteChat(gid, id) {
+    const box = state.chat.get(gid);
+    if (box) {
+      box.older = box.older.filter((m) => m.id !== id);
+      box.msgs = box.msgs.filter((m) => m.id !== id);
+      emit("chat", { gid, fresh: [] });
+    }
+    return F.deleteDoc(F.doc(db, "groups", gid, "chat", id));
+  }
+  // Background check for new messages through native networking (the Android and iPhone
+  // apps, while GPS runs with the screen off). since: { groupId: newest time already seen }
+  async function pollChatNative(since) {
+    const token = await nativeToken();
+    const out = [];
+    const val = (v) => (!v ? null : "stringValue" in v ? v.stringValue : "integerValue" in v ? Number(v.integerValue) : "doubleValue" in v ? v.doubleValue
+      : "mapValue" in v ? Object.fromEntries(Object.entries(v.mapValue.fields || {}).map(([k, x]) => [k, val(x)])) : null);
+    for (const gid of state.groups.keys()) {
+      const res = await NativeHttp.request({
+        url: `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/(default)/documents/groups/${gid}:runQuery`,
+        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        data: { structuredQuery: { from: [{ collectionId: "chat" }], where: { fieldFilter: { field: { fieldPath: "ct" }, op: "GREATER_THAN", value: { integerValue: String(Math.round(since[gid] || 0)) } } },
+          orderBy: [{ field: { fieldPath: "ct" }, direction: "ASCENDING" }], limit: 10 } },
+      });
+      if (res.status !== 200) continue;
+      const rows = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+      for (const r of Array.isArray(rows) ? rows : []) {
+        if (!r.document) continue;
+        const m = Object.fromEntries(Object.entries(r.document.fields || {}).map(([k, v]) => [k, val(v)]));
+        out.push({ ...m, id: r.document.name.split("/").pop(), gid });
+      }
+    }
+    return out;
   }
 
   /* pins: shared ones live in the group, private ones under your account */
@@ -1108,9 +1821,10 @@ const Cloud = (() => {
 
   return {
     state, init, on: (h) => handlers.add(h), signedIn: () => !!state.user, myName, uid: uidNow, cleanCode,
-    activeId: () => activeId, groupIds: () => (state.profile ? idsOf(state.profile) : null), switchGroup, restoreGroup,
+    activeId: () => activeId, groupIds: () => (state.profile ? idsOf(state.profile) : null), switchGroup, restoreGroup, primeToken,
     signUp, signIn, signOut, resetPassword, createGroup, joinGroup, leaveGroup, removeMember, setLocked,
     sendLive, stopLive, savePin, deletePin, getPhoto, optimistic, listTracks, getTrack, saveTrack, renameTrack, deleteTrack, deleteAccount, rename,
+    sendChat, deleteChat, loadEarlier, pollChatNative,
   };
 })();
 
@@ -1189,7 +1903,7 @@ function pinIcon(typeOrPin) {
 const pinSig = (p) => `${p.lat},${p.lng},${p.type},${p.src},${p.ownerUid || ""},${Cloud.uid() || ""}`;
 function addPinMarker(pin) {
   const m = L.marker([pin.lat, pin.lng], { icon: pinIcon(pin), title: pinName(pin), riseOnHover: true });
-  m.on("click", () => showPin(pin.id));
+  m.on("click", () => { if (!measureTap(m.getLatLng())) showPin(pin.id); });
   m.on("drag", () => {
     if (editing && editing.pin.id === pin.id) {
       const ll = m.getLatLng();
@@ -1478,7 +2192,7 @@ function renderTeam() {
     let m = teamMarkers.get(l.uid);
     if (!m) {
       m = L.marker([l.lat, l.lng], { icon: mateIcon(l), zIndexOffset: 800, keyboard: false });
-      m.on("click", () => showMate(l.uid));
+      m.on("click", () => { if (!measureTap(m.getLatLng())) showMate(l.uid); });
       m.addTo(map);
       teamMarkers.set(l.uid, m);
     } else m.setLatLng([l.lat, l.lng]).setIcon(mateIcon(l));
@@ -1578,9 +2292,9 @@ function renderGroup(open) {
           <div class="code">${esc(code)}</div>
           <div class="actions" style="margin-top:10px"><button class="btn" data-act="copy" data-text="${esc(code)}">Copy code</button>${navigator.share ? `<button class="btn" data-act="group-share">Send invite</button>` : ""}</div>
           ${g.locked ? `<p class="small" style="margin:8px 0 0">Locked. New members can’t join.</p>` : ""}</div></div>
-        <div class="sec"><button class="toggle" data-act="share-toggle" aria-pressed="${sharingHere}"><span class="t-text">Share my location with ${esc(g.name)}<small>${sharingHere ? `They see you until ${fmtTime(new Date(share.until))}. Updates only while Greylock is open.` : "Off. This group can’t see where you are."}</small></span><span class="switch"></span></button>
+        <div class="sec"><button class="toggle" data-act="share-toggle" aria-pressed="${sharingHere}"><span class="t-text">Share my location with ${esc(g.name)}<small>${sharingHere ? `They see you until ${fmtTime(new Date(share.until))}.${NativeGeo ? " Keeps updating with the screen off." : " Updates only while Greylock is open."}` : "Off. This group can’t see where you are."}</small></span><span class="switch"></span></button>
           ${sharingElsewhere.length ? `<p class="note">Also sharing with ${esc(sharingElsewhere.map(groupName).join(", "))}.</p><div class="actions" style="margin-top:6px"><button class="btn" data-act="share-stop-all">Stop sharing with all groups</button></div>` : ""}
-          ${share.on ? `<button class="btn block" style="margin-top:8px" data-act="pocket">Pocket mode: black screen, keeps sharing</button>` : ""}</div>
+          ${share.on && !NativeGeo ? `<button class="btn block" style="margin-top:8px" data-act="pocket">Pocket mode: black screen, keeps sharing</button>` : ""}</div>
         <div class="sec"><h3>Members</h3><ul class="list">${members.map((mb) => {
           const sharing = mb.l && mb.l.sharing && liveAge(mb.l) < 3 * 3600e3 && mb.uid !== me_.uid;
           const status = mb.uid === me_.uid ? (sharingHere ? "You, sharing" : "You") : sharing ? `Sharing, ${ageText(liveAge(mb.l)) === "now" ? "just now" : ageText(liveAge(mb.l)) + " ago"}${me ? `, ${fmtDist(distM(me, mb.l))} ${dir16(bearingDeg(me, mb.l))}` : ""}` : "Not sharing";
@@ -1615,6 +2329,411 @@ async function authSubmit() {
     if (mode === "signup") await Cloud.signUp(name, email, pw); else await Cloud.signIn(email, pw);
     toast(mode === "signup" ? "Account created" : "Signed in");
   } catch (e) { showErr("authErr", friendlyError(e)); }
+}
+
+/* ================= group chat ================= */
+// Each group has its own chat. Messages sync through Firestore like pins, so they queue
+// with no signal and send when it returns. A "spot" message carries a location.
+const CHAT_READ_KEY = "greylock.chatRead";
+const chatRead = (() => { try { return JSON.parse(localStorage.getItem(CHAT_READ_KEY) || "{}"); } catch (e) { return {}; } })();
+const saveChatRead = () => { try { localStorage.setItem(CHAT_READ_KEY, JSON.stringify(chatRead)); } catch (e) { /* full */ } };
+const chatStarted = Date.now();
+const chatAlerted = {}; // group id → newest message time already alerted
+let chatGid = null, chatDraft = "";
+const chatBox = (gid) => Cloud.state.chat.get(gid) || { msgs: [], older: [], done: true, loaded: false };
+const chatAll = (gid) => { const b = chatBox(gid); return [...b.older, ...b.msgs]; };
+const newestCt = (gid) => { const m = chatBox(gid).msgs; return m.length ? m[m.length - 1].ct || 0 : 0; };
+function unreadIn(gid) {
+  const seen = chatRead[gid] || 0, mine = Cloud.uid();
+  return chatBox(gid).msgs.filter((m) => m.ct > seen && m.uid !== mine).length;
+}
+function markChatRead(gid) {
+  const n = newestCt(gid);
+  if (n > (chatRead[gid] || 0)) { chatRead[gid] = n; saveChatRead(); }
+  renderChatBadge();
+}
+function renderChatBadge() {
+  const btn = $("#btnChat");
+  if (!btn) return;
+  const groups = Cloud.state.user ? [...Cloud.state.groups.keys()] : [];
+  btn.hidden = !groups.length;
+  const n = groups.reduce((t, g) => t + unreadIn(g), 0);
+  btn.dataset.count = n ? (n > 99 ? "99+" : String(n)) : "";
+  btn.setAttribute("aria-label", n ? `Group chat, ${n} unread` : "Group chat");
+}
+const chatPreview = (m) => (m.text ? m.text.replace(/\s+/g, " ").slice(0, 140) : m.spot ? `Shared a spot${m.spot.label ? `: ${m.spot.label}` : ""}` : "");
+const PIN_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s7-7.2 7-12.5A7 7 0 0 0 5 9.5C5 14.8 12 22 12 22z"/><circle cx="12" cy="9.5" r="2.5"/></svg>`;
+const SEND_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M4 12l16-8-6 16-2.5-6.5z"/><path d="M11.5 13.5L20 4"/></svg>`;
+const BELL_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/></svg>`;
+const linkify = (t) => esc(t).replace(/\bhttps?:\/\/(?:[^\s<&]|&amp;)+/g, (u) => {
+  const end = u.match(/[.,;:!?)\]]+$/), link = end ? u.slice(0, -end[0].length) : u;
+  return `<a href="${link}" target="_blank" rel="noopener">${link}</a>${end ? end[0] : ""}`;
+});
+function dayLabel(ms) {
+  const d = new Date(ms), t = new Date();
+  if (ymd(d) === ymd(t)) return "Today";
+  if (ymd(d) === ymd(new Date(t.getFullYear(), t.getMonth(), t.getDate() - 1))) return "Yesterday";
+  return fmtDay(d);
+}
+function chatSpotHtml(m) {
+  const s = m.spot;
+  const from = me ? `${fmtDist(distM(me, s))} ${dir16(bearingDeg(me, s))} of you` : fmtCoord(s);
+  return `<button class="spot" data-act="chat-spot" data-gid="${esc(chatGid)}" data-id="${esc(m.id)}">${PIN_SVG}<span><b>${esc(s.label || `${firstName(m.name)}’s spot`)}</b><small>${esc(from)}</small></span></button>`;
+}
+function chatListHtml(gid) {
+  const all = chatAll(gid), mine = Cloud.uid(), box = chatBox(gid);
+  const g = Cloud.state.groups.get(gid);
+  if (!box.loaded) return `<p class="muted chat-empty">Loading messages…</p>`;
+  if (!all.length) return `<p class="muted chat-empty">No messages yet. Say something to ${esc((g && g.name) || "your group")}, or share your spot.</p>`;
+  let html = box.done ? "" : `<div class="chat-more"><button class="btn" data-act="chat-earlier">Show earlier messages</button></div>`;
+  const owner = !!(g && g.ownerUid === mine);
+  let lastDay = "", lastUid = null, lastCt = 0;
+  for (const m of all) {
+    const day = dayLabel(m.ct || Date.now());
+    if (day !== lastDay) { html += `<div class="chat-day">${esc(day)}</div>`; lastDay = day; lastUid = null; }
+    const own = m.uid === mine;
+    const cont = m.uid === lastUid && m.ct - lastCt < 5 * 60e3;
+    lastUid = m.uid; lastCt = m.ct;
+    const time = fmtTime(new Date(m.ct || Date.now()));
+    html += `<div class="msg${own ? " own" : ""}${cont ? " cont" : ""}" data-id="${esc(m.id)}">
+      ${own || cont ? "" : `<span class="msg-av" style="background:${mateColor(m.uid)}">${esc(initials(m.name))}</span>`}
+      <div class="msg-body">${own || cont ? "" : `<div class="msg-name">${esc(m.name || "Member")}</div>`}
+        <div class="bubble"${own || owner ? ` data-act="chat-own" data-id="${esc(m.id)}"` : ""}>${m.text ? `<div class="msg-text">${linkify(m.text)}</div>` : ""}${m.spot ? chatSpotHtml(m) : ""}</div>
+        <div class="msg-time">${m.pending ? "Sending…" : esc(time)}</div></div></div>`;
+  }
+  return html;
+}
+const alertsAvailable = () => !!NativeNotify || ("Notification" in window && "serviceWorker" in navigator);
+function chatHtml(gid) {
+  const groups = [...Cloud.state.groups.values()].sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  const tabs = groups.length > 1 ? `<div class="filters chat-groups" role="tablist">${groups.map((g) => {
+    const n = g.id === gid ? 0 : unreadIn(g.id);
+    return `<button role="tab" aria-selected="${g.id === gid}" class="${g.id === gid ? "on" : ""}" data-act="chat-group" data-gid="${g.id}">${esc(g.name)}${n ? ` <span class="cbadge">${n}</span>` : ""}</button>`;
+  }).join("")}</div>` : "";
+  const alerts = alertsAvailable()
+    ? `<button class="chat-bell${prefs.chatAlerts ? " on" : ""}" data-act="chat-alerts" aria-pressed="${!!prefs.chatAlerts}" aria-label="Message alerts when Greylock is in the background">${BELL_SVG}<span>${prefs.chatAlerts ? "Alerts on" : "Alerts off"}</span></button>` : "";
+  return `<div class="chat-top">${tabs}${alerts}</div>
+    <div class="chat-list" id="chatList">${chatListHtml(gid)}</div>
+    <form class="chat-compose" id="chatForm" autocomplete="off">
+      <button type="button" class="chat-spotbtn" data-act="chat-share-spot" aria-label="Share my spot">${PIN_SVG}</button>
+      <textarea id="chatInput" class="input" rows="1" maxlength="1000" enterkeyhint="send" placeholder="Message" aria-label="Message">${esc(chatDraft)}</textarea>
+      <button type="submit" class="chat-send" aria-label="Send">${SEND_SVG}</button>
+    </form>`;
+}
+function scrollChatToEnd() {
+  const list = $("#chatList");
+  if (list) list.scrollTop = list.scrollHeight;
+}
+// opens the given group's chat; otherwise the group with the newest unread message, or the one on the map
+function openChat(gid) {
+  const groups = Cloud.state.groups;
+  if (!gid || !groups.has(gid)) {
+    const unread = [...groups.keys()].filter((g) => unreadIn(g) > 0).sort((a, b) => newestCt(b) - newestCt(a));
+    gid = unread[0] || (groups.has(Cloud.activeId()) ? Cloud.activeId() : [...groups.keys()][0]) || null;
+  }
+  chatGid = gid;
+  if (!chatGid) { renderGroup(true); return toast("Join or start a group to chat"); }
+  const g = groups.get(chatGid);
+  openSheet(g ? g.name : "Chat", chatHtml(chatGid), { kind: "chat", tall: true });
+  sheet.classList.add("chat");
+  requestAnimationFrame(scrollChatToEnd);
+  if (document.visibilityState === "visible") markChatRead(chatGid);
+  // the apps ask once whether message alerts may be shown
+  if (NativeNotify && prefs.chatAlerts === undefined) setChatAlerts(true, true);
+}
+function renderChat() {
+  if (sheetKind !== "chat" || !chatGid) return;
+  const list = $("#chatList");
+  if (!list) return;
+  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+  const prevHeight = list.scrollHeight, prevTop = list.scrollTop;
+  list.innerHTML = chatListHtml(chatGid);
+  renderChatTop();
+  if (atEnd) scrollChatToEnd();
+  else if (renderChat.keepTop) list.scrollTop = prevTop + (list.scrollHeight - prevHeight);
+  renderChat.keepTop = false;
+}
+// group tabs (with unread counts) and the alerts switch
+function renderChatTop() {
+  const top = $(".chat-top");
+  if (!top || sheetKind !== "chat") return;
+  const tmp = document.createElement("div");
+  tmp.innerHTML = chatHtml(chatGid);
+  top.replaceWith(tmp.querySelector(".chat-top"));
+}
+function onChatUpdate({ gid, fresh }) {
+  // a group seen for the first time on this phone: its history doesn't count as unread
+  if (chatRead[gid] === undefined && chatBox(gid).synced) { chatRead[gid] = newestCt(gid); saveChatRead(); }
+  const viewing = sheetKind === "chat" && chatGid === gid && document.visibilityState === "visible";
+  if (sheetKind === "chat") { if (chatGid === gid) renderChat(); else renderChatTop(); }
+  if (viewing) markChatRead(gid);
+  const mine = Cloud.uid();
+  const incoming = (fresh || []).filter((m) => m.uid !== mine && m.ct > chatStarted - 5000 && m.ct > (chatAlerted[gid] || 0) && m.ct > (chatRead[gid] || 0));
+  if (incoming.length) {
+    chatAlerted[gid] = Math.max(...incoming.map((m) => m.ct));
+    if (!viewing) alertChat(gid, incoming);
+  }
+  renderChatBadge();
+}
+function alertChat(gid, msgs) {
+  const last = msgs[msgs.length - 1];
+  if (document.visibilityState === "visible") {
+    const many = Cloud.state.groups.size > 1 ? ` (${groupName(gid)})` : "";
+    toast(`${firstName(last.name)}${many}: ${chatPreview(last)}`, 4000);
+  } else notifyChat(gid, msgs);
+}
+// a stable 31-bit number for each message, so the same message never alerts twice
+const msgNum = (id) => { let h = 7; for (const ch of String(id)) h = (h * 31 + ch.charCodeAt(0)) | 0; return Math.abs(h) || 1; };
+function notifyChat(gid, msgs) {
+  if (!prefs.chatAlerts) return;
+  const title = (m) => `${m.name || "Member"}${Cloud.state.groups.size > 1 ? ` · ${groupName(gid)}` : ""}`;
+  if (NativeNotify) {
+    NativeNotify.schedule({ notifications: msgs.slice(-3).map((m) => ({ id: msgNum(m.id), title: title(m), body: chatPreview(m), extra: { gid },
+      ...(IS_ANDROID_APP ? { smallIcon: "ic_tracking", iconColor: "#FF6A13" } : {}) })) }).catch(() => {});
+    return;
+  }
+  if ("Notification" in window && Notification.permission === "granted" && navigator.serviceWorker) {
+    const m = msgs[msgs.length - 1];
+    navigator.serviceWorker.ready.then((reg) => reg.showNotification(title(m), {
+      body: msgs.length > 1 ? `${chatPreview(m)} (+${msgs.length - 1} more)` : chatPreview(m),
+      tag: `chat-${gid}`, renotify: true, icon: "icons/icon-192.png", badge: "icons/favicon-32.png", data: { gid },
+    })).catch(() => {});
+  }
+}
+async function setChatAlerts(on, quiet) {
+  if (on) {
+    let ok = false;
+    try {
+      if (NativeNotify) ok = (await NativeNotify.requestPermissions()).display === "granted";
+      else if ("Notification" in window) ok = (await Notification.requestPermission()) === "granted";
+    } catch (e) { ok = false; }
+    if (!ok) { if (!quiet) toast("Notifications are blocked for Greylock. Allow them in your phone’s settings.", 4200); on = false; }
+  }
+  prefs.chatAlerts = on;
+  savePrefs();
+  if (sheetKind === "chat") renderChat();
+  if (on && !quiet) toast(NativeGeo ? "You’ll get alerts while Greylock records or shares with the screen off" : "You’ll get alerts while Greylock is open in the background", 4200);
+}
+// The Firestore connection pauses when the app is in the background, so while GPS keeps the
+// Android and iPhone apps awake (recording or sharing), check for new messages about once a minute.
+let chatPolling = false, chatPolled = 0;
+function chatBackgroundCheck() {
+  if (!NativeHttp || !prefs.chatAlerts || chatPolling || document.visibilityState !== "hidden" || !Cloud.signedIn()) return;
+  if (!nativeMode || nativeMode === "fg" || Date.now() - chatPolled < 55e3) return;
+  const since = {};
+  for (const gid of Cloud.state.groups.keys()) since[gid] = Math.max(newestCt(gid), chatAlerted[gid] || 0, chatRead[gid] || 0, chatStarted - 60e3);
+  chatPolling = true;
+  chatPolled = Date.now();
+  Cloud.pollChatNative(since).then((rows) => {
+    const mine = Cloud.uid(), by = {};
+    for (const m of rows) if (m.uid !== mine && m.ct > since[m.gid] && m.ct > (chatAlerted[m.gid] || 0)) (by[m.gid] = by[m.gid] || []).push(m);
+    for (const [gid, list] of Object.entries(by)) {
+      chatAlerted[gid] = Math.max(...list.map((m) => m.ct));
+      notifyChat(gid, list);
+    }
+  }).catch(() => {}).finally(() => { chatPolling = false; });
+}
+function sendChatMessage(extra) {
+  const input = $("#chatInput");
+  const text = ((input && input.value) || "").trim();
+  if (!chatGid || (!text && !extra)) return;
+  Cloud.sendChat(chatGid, { text, ...(extra || {}) }).catch((e) => toast(`Couldn’t send: ${friendlyError(e)}`, 4200));
+  chatDraft = "";
+  if (input) { input.value = ""; autoGrow(input); }
+  if (navigator.onLine === false) toast("No signal. It sends when you’re back in range.");
+}
+function shareSpotToChat(gid, spot) {
+  Cloud.sendChat(gid, { text: "", spot }).catch((e) => toast(`Couldn’t send: ${friendlyError(e)}`, 4200));
+}
+function autoGrow(el) {
+  el.style.height = "auto";
+  el.style.height = Math.min(el.scrollHeight + 2, 132) + "px";
+}
+document.addEventListener("submit", (e) => {
+  if (e.target.id !== "chatForm") return;
+  e.preventDefault();
+  sendChatMessage();
+});
+document.addEventListener("input", (e) => {
+  if (e.target.id !== "chatInput") return;
+  chatDraft = e.target.value;
+  autoGrow(e.target);
+});
+document.addEventListener("keydown", (e) => {
+  // Enter sends on a keyboard; Shift+Enter adds a line
+  if (e.target.id !== "chatInput" || e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+  e.preventDefault();
+  sendChatMessage();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && sheetKind === "chat" && chatGid) markChatRead(chatGid);
+});
+// keep the chat box above the on-screen keyboard (iPhone, and Android browsers)
+if (window.visualViewport) {
+  const vv = window.visualViewport;
+  const fit = () => {
+    const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+    document.documentElement.style.setProperty("--kb", kb + "px");
+    document.documentElement.style.setProperty("--vvh", Math.round(vv.height) + "px");
+    document.body.classList.toggle("kb-open", kb > 80);
+    if (kb > 80 && sheetKind === "chat") requestAnimationFrame(scrollChatToEnd);
+  };
+  vv.addEventListener("resize", fit);
+  vv.addEventListener("scroll", fit);
+}
+
+/* ================= measuring ================= */
+// Tap the map, a pin, or line up the crosshair to drop points. A line gives the distance;
+// "Area" (or tapping the first point) closes the shape and gives acres. Nothing is saved.
+const measure = { on: false, pts: [], area: false, group: null, casing: null, line: null, poly: null, preview: null, marks: [], labels: [] };
+const ACRE_M2 = 4046.8564224;
+// spherical polygon area in square meters (accurate to well under 1% at field sizes)
+function geodesicArea(pts) {
+  if (pts.length < 3) return 0;
+  let a = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const p1 = pts[i], p2 = pts[(i + 1) % pts.length];
+    a += (p2.lng - p1.lng) * toR * (2 + Math.sin(p1.lat * toR) + Math.sin(p2.lat * toR));
+  }
+  return Math.abs((a * R_EARTH * R_EARTH) / 2);
+}
+function fmtArea(m2) {
+  const ac = m2 / ACRE_M2;
+  if (ac < 0.1) return `${Math.round(m2 * 10.7639).toLocaleString()} sq ft`;
+  return `${ac < 10 ? ac.toFixed(2) : ac < 100 ? ac.toFixed(1) : Math.round(ac).toLocaleString()} acres`;
+}
+const fmtFeet = (m) => (m < 1609.344 ? `${Math.round(m * 3.28084).toLocaleString()} ft` : fmtDist(m));
+function pathLength(pts, closed) {
+  let d = 0;
+  for (let i = 1; i < pts.length; i++) d += distM(pts[i - 1], pts[i]);
+  if (closed && pts.length > 2) d += distM(pts[pts.length - 1], pts[0]);
+  return d;
+}
+const measureVertexIcon = (first) => L.divIcon({ className: "", html: `<div class="mvert-hit"><div class="mvert${first ? " first" : ""}"></div></div>`, iconSize: [36, 36], iconAnchor: [18, 18] });
+function startMeasure() {
+  if (measure.on) return;
+  closeSheet();
+  measure.on = true;
+  measure.pts = []; measure.area = false; measure.marks = []; measure.labels = [];
+  measure.group = L.layerGroup().addTo(map);
+  measure.poly = L.polygon([], { stroke: false, fillColor: "#FF6A13", fillOpacity: 0.2, interactive: false }).addTo(measure.group);
+  measure.casing = L.polyline([], { color: "#fff", weight: 7, opacity: 0.85, interactive: false }).addTo(measure.group);
+  measure.line = L.polyline([], { color: "#FF6A13", weight: 4, interactive: false }).addTo(measure.group);
+  measure.preview = L.polyline([], { color: "#fff", weight: 3, opacity: 0.95, dashArray: "6 7", interactive: false }).addTo(measure.group);
+  map.doubleClickZoom.disable(); // a double tap would add two points
+  map.on("move", updateMeasurePreview);
+  map.on("zoomend", redrawMeasure);
+  document.body.classList.add("measuring");
+  $("#measureBar").hidden = false;
+  const b = $("#btnMeasure");
+  b.classList.add("on"); b.setAttribute("aria-pressed", "true");
+  drawMeasure();
+}
+function stopMeasure() {
+  if (!measure.on) return;
+  measure.on = false;
+  map.off("move", updateMeasurePreview);
+  map.off("zoomend", redrawMeasure);
+  map.doubleClickZoom.enable();
+  if (measure.group) map.removeLayer(measure.group);
+  measure.group = null; measure.pts = []; measure.marks = []; measure.labels = [];
+  document.body.classList.remove("measuring");
+  $("#measureBar").hidden = true;
+  const b = $("#btnMeasure");
+  b.classList.remove("on"); b.setAttribute("aria-pressed", "false");
+}
+function addMeasurePoint(ll) {
+  const p = { lat: ll.lat, lng: ll.lng };
+  // tapping back on the first point closes the shape
+  if (measure.pts.length >= 3 && !measure.area) {
+    const a = map.latLngToContainerPoint([measure.pts[0].lat, measure.pts[0].lng]), b = map.latLngToContainerPoint(ll);
+    if (a.distanceTo(b) < 18) { measure.area = true; return drawMeasure(); }
+  }
+  if (measure.area) measure.area = false; // adding after closing reopens it as a line
+  measure.pts.push(p);
+  const i = measure.pts.length - 1;
+  const m = L.marker([p.lat, p.lng], { icon: measureVertexIcon(i === 0), draggable: true, keyboard: false, zIndexOffset: 1000, bubblingMouseEvents: false }).addTo(measure.group);
+  m.on("drag", () => { const q = m.getLatLng(); measure.pts[measure.marks.indexOf(m)] = { lat: q.lat, lng: q.lng }; drawMeasure(true); });
+  m.on("dragend", () => drawMeasure());
+  m.on("click", () => { if (measure.marks.indexOf(m) === 0 && measure.pts.length >= 3) { measure.area = !measure.area; drawMeasure(); } });
+  measure.marks.push(m);
+  drawMeasure();
+}
+// true when the tap went into the measurement (so pins and markers don't open their sheets)
+function measureTap(ll) {
+  if (!measure.on) return false;
+  addMeasurePoint(ll);
+  return true;
+}
+function undoMeasure() {
+  if (measure.area) { measure.area = false; return drawMeasure(); }
+  const m = measure.marks.pop();
+  if (m) measure.group.removeLayer(m);
+  measure.pts.pop();
+  drawMeasure();
+}
+function drawMeasure(dragging) {
+  const pts = measure.pts, closed = measure.area && pts.length >= 3;
+  const lls = pts.map((p) => [p.lat, p.lng]);
+  const ring = closed ? [...lls, lls[0]] : lls;
+  measure.line.setLatLngs(ring);
+  measure.casing.setLatLngs(ring);
+  measure.poly.setLatLngs(closed ? lls : []);
+  // a length label on each leg
+  for (const l of measure.labels) measure.group.removeLayer(l);
+  measure.labels = [];
+  const legs = closed ? pts.length : pts.length - 1;
+  if (legs <= 30) {
+    for (let i = 0; i < legs; i++) {
+      const a = pts[i], b = pts[(i + 1) % pts.length];
+      const d = distM(a, b);
+      if (map.latLngToContainerPoint([a.lat, a.lng]).distanceTo(map.latLngToContainerPoint([b.lat, b.lng])) < 56) continue;
+      const mid = L.latLng((a.lat + b.lat) / 2, (a.lng + b.lng) / 2);
+      measure.labels.push(L.marker(mid, { icon: L.divIcon({ className: "", html: `<span class="mlabel">${esc(fmtDist(d))}</span>`, iconSize: [0, 0] }), interactive: false, keyboard: false }).addTo(measure.group));
+    }
+  }
+  measure.marks.forEach((m, i) => m.setIcon(measureVertexIcon(i === 0)));
+  if (!dragging) updateMeasurePreview();
+  else renderMeasureBar();
+}
+// leg labels hide when a leg is too short on screen, so they're redone after zooming
+function redrawMeasure() { if (measure.on) drawMeasure(); }
+function updateMeasurePreview() {
+  if (!measure.on) return;
+  const last = measure.pts[measure.pts.length - 1];
+  measure.preview.setLatLngs(last && !measure.area ? [[last.lat, last.lng], map.getCenter()] : []);
+  renderMeasureBar();
+}
+function renderMeasureBar() {
+  const pts = measure.pts, n = pts.length, c = map.getCenter();
+  const total = $("#mTotal"), sub = $("#mSub");
+  if (!total) return;
+  let big, small;
+  if (measure.area && n >= 3) {
+    big = fmtArea(geodesicArea(pts));
+    small = `Perimeter ${fmtDist(pathLength(pts, true))}, ${n} points. Undo reopens the line.`;
+  } else if (n === 0) {
+    big = "Tap the map to start";
+    small = "Or line up the crosshair and tap Point. Pins count too.";
+  } else {
+    const last = pts[n - 1], toC = distM(last, c), brgC = bearingDeg(last, c);
+    if (n === 1) {
+      big = `${fmtDist(toC)} to the crosshair`;
+      small = `${dir16(brgC)} (${Math.round(brgC)}°), ${fmtFeet(toC)}`;
+    } else {
+      const len = pathLength(pts, false), leg = distM(pts[n - 2], last), brg = bearingDeg(pts[n - 2], last);
+      big = fmtDist(len);
+      small = `Last leg ${fmtDist(leg)} ${dir16(brg)} (${Math.round(brg)}°). With the crosshair: ${fmtDist(len + toC)}.`;
+    }
+  }
+  total.textContent = big;
+  sub.textContent = small;
+  const shape = $("#mShapeBtn");
+  $("#mShape").textContent = measure.area ? "Line" : "Area";
+  shape.setAttribute("aria-pressed", String(measure.area));
+  shape.setAttribute("aria-label", measure.area ? "Reopen the shape as a line" : "Close the shape to measure area");
+  shape.disabled = n < 3;
+  $("#mUndo").disabled = n === 0;
 }
 
 /* ================= guide-to ================= */
@@ -1666,7 +2785,7 @@ function keepAwake(on, reason = "rec") {
   return syncWake();
 }
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState !== "visible") return;
+  if (document.visibilityState !== "visible") { if (NativeHttp) Cloud.primeToken(); return; }
   if (wakeReasons.size) syncWake(); // the lock drops whenever the app is hidden
   updateStatus();
   refreshWeather();
@@ -1675,7 +2794,7 @@ document.addEventListener("visibilitychange", () => {
 async function startRec() {
   rec = { id: uid(), name: `Track ${fmtDay(new Date())}`, start: Date.now(), end: null, points: [], dist: 0 };
   recLine = L.polyline([], { color: "#FF6A13", weight: 4, opacity: 0.95, interactive: false }).addTo(map);
-  if (prefs.keepAwake) keepAwake(true);
+  if (prefs.keepAwake && !NativeGeo) keepAwake(true);
   await DB.put("tracks", rec);
   recTicker = setInterval(() => { renderChips(); if (sheetKind === "tracks") renderTracks(); }, 5000);
   if (me) onTrackPoint(me);
@@ -1745,11 +2864,13 @@ async function renderTracks(open) {
   if (rec) {
     html += `<div class="row"><div class="grow"><div class="big">${fmtDist(rec.dist)}</div><div class="muted">${fmtClock(Date.now() - rec.start)} recording, ${rec.points.length} points</div></div>
       <button class="btn primary" data-act="rec-stop">Stop and save</button></div>
-      <button class="btn block" style="margin-top:10px" data-act="pocket">Pocket mode: black screen, keeps recording</button>`;
+      ${NativeGeo ? "" : `<button class="btn block" style="margin-top:10px" data-act="pocket">Pocket mode: black screen, keeps recording</button>`}`;
   } else {
     html += `<button class="btn primary block" data-act="rec-start">Start recording</button>`;
   }
-  html += `<button class="toggle" data-act="awake-toggle" aria-pressed="${prefs.keepAwake}"><span class="t-text">Keep screen on while recording<small>Phones pause GPS when the screen locks, so a locked phone leaves gaps</small></span><span class="switch"></span></button></div>`;
+  html += NativeGeo
+    ? `<p class="note">Recording keeps going with the screen off. ${IS_ANDROID_APP ? "Android shows a notification" : "Your iPhone shows a blue location indicator"} while it runs.</p></div>`
+    : `<button class="toggle" data-act="awake-toggle" aria-pressed="${prefs.keepAwake}"><span class="t-text">Keep screen on while recording<small>Phones pause GPS when the screen locks, so a locked phone leaves gaps</small></span><span class="switch"></span></button></div>`;
   html += `<div class="sec"><h3>Saved tracks</h3>`;
   if (trackList.length) {
     html += `<ul class="list">${trackList.map((t) => {
@@ -2483,7 +3604,10 @@ async function renderLayers(open) {
   } catch (e) { /* ignore */ }
   const ov = (id, label, sub) => `<button class="toggle" data-act="overlay" data-id="${id}" aria-pressed="${!!prefs.overlays[id]}"><span class="t-text">${label}${sub ? `<small>${sub}</small>` : ""}</span><span class="switch"></span></button>`;
   let html = "";
-  if (!isStandalone() && /iphone|ipad|ipod/i.test(navigator.userAgent)) {
+  if (!CAP && /android/i.test(navigator.userAgent)) {
+    html += `<div class="sec"><div class="warn">There’s an Android app that keeps recording and sharing with the screen off. <a href="${ANDROID_APK}" style="font-weight:700">Download Greylock.apk</a>, open it, and allow your browser to install apps if asked.</div></div>`;
+  }
+  if (!CAP && !isStandalone() && /iphone|ipad|ipod/i.test(navigator.userAgent)) {
     html += `<div class="sec"><div class="warn">For full screen and offline use, tap Share, then “Add to Home Screen”, and open Greylock from there.</div></div>`;
   }
   html += `<div class="sec"><h3>Base map</h3><div class="bases">${BASES.map((id) => `<button class="${currentBase === id ? "on" : ""}" data-act="base" data-id="${id}" aria-pressed="${currentBase === id}"><div class="swatch" style="background:${TILESETS[id].swatch}"></div><span>${esc(TILESETS[id].label)}</span></button>`).join("")}</div></div>
@@ -2778,6 +3902,58 @@ document.addEventListener("click", async (e) => {
     case "area-del": return deleteArea(id);
     case "export-gpx": return exportGpx();
     case "backup": return backup();
+    case "search-pick": {
+      const list = el.dataset.recent ? recentSearches() : search.results || [];
+      const r = list[+el.dataset.i];
+      if (r) pickSearch(r);
+      return;
+    }
+    case "search-clear-recent": try { localStorage.removeItem(RECENT_KEY); } catch (err) { /* ignore */ } return renderSearch();
+    case "search-mark-go": if (searchMark) { flyTo(searchMark); if (!AREA_KINDS.has(searchMark.kind)) showLandInfo(L.latLng(searchMark.lat, searchMark.lng), { title: searchMark.name }); } return;
+    case "search-mark-clear": return clearSearchMark();
+    case "chat-group": chatDraft = ($("#chatInput") || {}).value || ""; return openChat(el.dataset.gid);
+    case "chat-earlier": {
+      el.disabled = true;
+      el.textContent = "Loading…";
+      renderChat.keepTop = true;
+      try { await Cloud.loadEarlier(chatGid); } catch (err) { toast("Couldn’t load earlier messages"); renderChat(); }
+      return;
+    }
+    case "chat-share-spot": {
+      if (!me) { toast("Waiting for GPS to find you…"); startGPS(); return; }
+      return sendChatMessage({ spot: { lat: me.lat, lng: me.lng, acc: me.acc } });
+    }
+    case "chat-spot": {
+      const m = chatAll(el.dataset.gid).find((x) => x.id === el.dataset.id);
+      if (!m || !m.spot) return;
+      const label = m.spot.label || `${firstName(m.name)}’s spot`;
+      setSearchMark({ kind: "coord", name: label, lat: m.spot.lat, lng: m.spot.lng, zoom: 17 });
+      map.setView([m.spot.lat, m.spot.lng], Math.max(map.getZoom(), 16));
+      return showLandInfo(L.latLng(m.spot.lat, m.spot.lng), { title: label });
+    }
+    case "chat-own": {
+      if (e.target.closest("a")) return;
+      const m = chatAll(chatGid).find((x) => x.id === el.dataset.id);
+      if (!m || !confirm(m.uid === Cloud.uid() ? "Delete this message for everyone?" : `Delete ${firstName(m.name)}’s message for everyone?`)) return;
+      Cloud.deleteChat(chatGid, m.id).catch((err) => toast(friendlyError(err), 4000));
+      return;
+    }
+    case "chat-alerts": return setChatAlerts(!prefs.chatAlerts);
+    case "measure": return measure.on ? stopMeasure() : startMeasure();
+    case "m-add": return addMeasurePoint(map.getCenter());
+    case "m-me":
+      if (!me) { toast("Waiting for GPS to find you…"); startGPS(); return; }
+      addMeasurePoint(L.latLng(me.lat, me.lng));
+      return;
+    case "m-undo": return undoMeasure();
+    case "m-shape": if (measure.pts.length >= 3) { measure.area = !measure.area; drawMeasure(); } return;
+    case "m-done": return stopMeasure();
+    case "land-to-chat": {
+      const g = Cloud.state.group;
+      if (!g) return;
+      shareSpotToChat(g.id, { lat: +el.dataset.lat, lng: +el.dataset.lng, label: el.dataset.label || "" });
+      return toast(`Sent to ${g.name}`);
+    }
   }
 });
 
@@ -2790,9 +3966,10 @@ map.on("click", (e) => {
     return;
   }
   if (sheetKind === "download") return;
+  if (measureTap(e.latlng)) return;
   showLandInfo(e.latlng);
 });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (pocket) exitPocket(); else if (sheetKind) closeSheet(); } });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (pocket) exitPocket(); else if (sheetKind) closeSheet(); else if (measure.on) stopMeasure(); } });
 
 /* ================= start ================= */
 (async function init() {
@@ -2804,12 +3981,36 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (pock
   startGPS();
   try { await loadPins(); } catch (e) { toast("Couldn't open saved pins on this device"); }
   let lastGroupId = null, groupsKnown = false;
-  Cloud.on((what) => {
+  // a tapped message alert opens that group's chat
+  let pendingChat = new URLSearchParams(location.search).get("chat");
+  const openPendingChat = () => {
+    if (!pendingChat || !Cloud.state.groups.has(pendingChat)) return;
+    const gid = pendingChat;
+    pendingChat = null;
+    try { history.replaceState(null, "", location.pathname); } catch (e) { /* ignore */ }
+    openChat(gid);
+  };
+  if (NativeNotify && NativeNotify.addListener) {
+    NativeNotify.addListener("localNotificationActionPerformed", (ev) => {
+      const gid = ev && ev.notification && ev.notification.extra && ev.notification.extra.gid;
+      if (gid) { pendingChat = gid; openPendingChat(); }
+    }).catch?.(() => {});
+  }
+  if (navigator.serviceWorker) {
+    navigator.serviceWorker.addEventListener("message", (ev) => {
+      if (ev.data && ev.data.openChat) { pendingChat = ev.data.openChat; openPendingChat(); }
+    });
+  }
+  Cloud.on((what, data) => {
     if (what === "pins") refreshPins();
     if (what === "live") renderTeam();
+    if (what === "chat") onChatUpdate(data);
     if (what === "auth") {
       refreshPins();
       renderChips();
+      renderChatBadge();
+      openPendingChat();
+      if (sheetKind === "chat" && chatGid && !Cloud.state.groups.has(chatGid)) closeSheet();
       const gid = Cloud.activeId();
       // sharing saved by the single-group version: carry it over to the active group
       if (share.on && !share.groups.length && gid) { share.groups = [gid]; saveShare(); }
@@ -2834,6 +4035,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (pock
   });
   Cloud.init();
   setInterval(() => { maybeSendLive(); renderTeam(); }, 30000);
+  setInterval(chatBackgroundCheck, 60000);
   drawAreaOutlines();
   initSafePanes();
   refreshSafety();

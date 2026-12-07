@@ -6,6 +6,8 @@ rules_version = '2';
 // groups/{code}              the invite code is the document id; anyone signed in who
 //                            knows it can look it up and join (unless locked)
 // groups/{code}/pins|live    members only; shared pins editable by their creator or the owner
+// groups/{code}/chat         members only; you post as yourself, messages can't be edited,
+//                            and the writer or the group owner can delete one
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -37,6 +39,10 @@ service cloud.firestore {
           && !(request.auth.uid in resource.data.members)
           && onlyChanges(['members', 'names'])
           && request.resource.data.members.toSet() == resource.data.members.toSet().union([request.auth.uid].toSet()))
+        // rename: change only your own entry in the names list
+        || (request.auth.uid in resource.data.members
+          && onlyChanges(['names'])
+          && request.resource.data.names.diff(resource.data.names).affectedKeys().hasOnly([request.auth.uid]))
         // leave: remove only yourself
         || (request.auth.uid in resource.data.members
           && request.auth.uid != resource.data.ownerUid
@@ -64,6 +70,26 @@ service cloud.firestore {
         allow read: if isMember(gid);
         allow write: if isMember(gid) && request.auth.uid == uid;
         allow delete: if isGroupOwner(gid);
+      }
+
+      match /chat/{msgId} {
+        allow read: if isMember(gid);
+        allow create: if isMember(gid)
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.keys().hasOnly(['uid', 'name', 'text', 'ct', 'at', 'spot'])
+          && request.resource.data.keys().hasAll(['uid', 'name', 'text', 'ct', 'at'])
+          && request.resource.data.text is string && request.resource.data.text.size() <= 1000
+          && request.resource.data.name is string && request.resource.data.name.size() <= 80
+          && request.resource.data.ct is int
+          && request.resource.data.at == request.time
+          && (request.resource.data.text.size() > 0 || 'spot' in request.resource.data)
+          && (!('spot' in request.resource.data)
+            || (request.resource.data.spot is map
+              && request.resource.data.spot.keys().hasOnly(['lat', 'lng', 'acc', 'label'])
+              && request.resource.data.spot.lat is number && request.resource.data.spot.lng is number));
+        allow update: if false;
+        allow delete: if isMember(gid)
+          && (resource.data.uid == request.auth.uid || isGroupOwner(gid));
       }
     }
   }

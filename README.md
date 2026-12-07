@@ -42,6 +42,60 @@ Accounts let your group share pins and see each other on the map. It runs on Goo
 - Pin photos are shrunk and stored with the pin, because Firebase's file storage now requires a paid plan.
 - The free plan allows 50,000 reads and 20,000 writes a day. A group of 5 sharing all day uses well under half.
 
+**Group chat**
+- The chat button (speech bubble, under the people button) appears once you're in a group. Each group has its own chat; with more than one group, tabs at the top switch between them, and a number shows unread messages.
+- The pin button next to the message box sends **your spot**. Anyone can tap it to see it on the map, get directions, or be guided there. The "This spot" sheet (after tapping the map or searching) also has a **Send to** button for the group.
+- Messages written with no signal wait on the phone and send when you're back in range.
+- Tap one of your own messages to delete it. The group owner can delete any message. Deleting a group deletes its chat; restoring a group brings back its pins but not its messages.
+- **Alerts:** in the Android and iPhone apps, Greylock asks once to show notifications. You get a notification for new messages while the app is recording a track or sharing your location with the screen off (it checks about once a minute). When the app is fully closed, nothing can alert you; a free Firebase project can't send push notifications without a paid plan and server code. In the home-screen web app, the bell at the top of the chat turns on alerts while Greylock is open in the background.
+- Each phone loads the newest 40 messages of each group when it starts, so chat adds a few hundred reads a day per person. That's small next to live locations.
+
+**After updating Greylock to the version with chat,** paste `firestore.rules` into Firestore → Rules again and click **Publish**. Without the new rules, messages won't send.
+
+## Android app (optional)
+
+The Android app is a thin native shell around the live site, so website updates reach it automatically. What it adds: GPS keeps recording and sharing with the screen off, with a notification while it runs.
+
+GitHub builds it from `android-app/` and `.github/workflows/android.yml`, and publishes it at
+`https://github.com/Clayton-66261/greylock/releases/download/android/Greylock.apk`.
+
+- **One-time setup:** add the `GREYLOCK_KEYSTORE` and `GREYLOCK_KEYSTORE_PASSWORD` repository secrets (Settings → Secrets and variables → Actions). Keep the signing key backed up; every future APK must be signed with the same key or phones refuse the update.
+- **New build:** happens automatically when `android-app/` changes, or run it from the **Actions** tab → Build Android app → Run workflow.
+- **Install:** open the download link on the Android phone, open the file, and allow the browser to install apps if asked. New builds install over the old one.
+
+## iPhone app (optional, sideloaded)
+
+Like the Android app, it's a native shell around the live site that keeps GPS recording and sharing with the screen off. GitHub builds it on a Mac from `ios-app/` and `.github/workflows/ios.yml`, and publishes an unsigned file at
+`https://github.com/Clayton-66261/greylock/releases/download/iphone/Greylock.ipa`.
+
+**Installing with Sideloadly (Windows):**
+1. Install iTunes and iCloud from apple.com (not the Microsoft Store versions), then install Sideloadly from sideloadly.io.
+2. Plug in the iPhone, unlock it, and tap **Trust** on the phone.
+3. Open Sideloadly, drag in `Greylock.ipa`, enter your Apple ID, and click **Start**.
+4. On the iPhone: **Settings → General → VPN & Device Management**, tap your Apple ID, and tap **Trust**. On iOS 16 or later, also turn on **Settings → Privacy & Security → Developer Mode** and restart when asked.
+5. Open Greylock, allow location, and sign in.
+
+With a free Apple ID the app stops opening after 7 days. Plug in and click **Start** in Sideloadly again to renew it; your data stays. Sideloadly's automatic refresh can do this over Wi-Fi while the PC is on.
+
+## Search
+
+Tap the magnifying glass at the top of the map buttons. It finds:
+
+- **Coordinates** in any common format: `42.6372, -73.1659`, `42°38'14"N 73°09'57"W`, `N42 38.230 W73 09.957`, UTM `18T 650370 4722156`, or a pasted Google Maps link. A missing minus sign on the longitude is fine. Coordinates work with no signal.
+- **Addresses** from MassGIS's statewide 911 address points (`464 N Houghton St, Clarksburg`). Adding the town makes it faster and more exact. If the house number isn't listed, you get the street.
+- **Places:** state forests, WMAs and conservation land (EEA open space), mountains, ponds, streams and villages (USGS place names, plus MassGIS lake and pond names), towns, and ZIP codes. Town names work with no signal.
+
+Picking a result moves the map there and leaves an orange marker; addresses and points also open the owner and land details for that spot. The chip at the top of the map brings you back to it, and its × removes it. Your last eight picks are listed when the search box is empty.
+
+## Measure
+
+Tap the ruler (under the layers button) to measure. Tap the map to drop points, or line up the crosshair and tap **Point**; **My spot** adds where you're standing, and tapping a pin adds the pin. The panel shows the total distance, the last leg with its compass direction, and how far the crosshair is from the last point, so you can pan around to check a distance before committing.
+
+- Three or more points: tap **Area** (or tap the first point) to close the shape and get acres and the perimeter. **Line** reopens it.
+- Drag any point to adjust it. **Undo** removes the last point.
+- **Done** clears everything; measurements aren't saved.
+- Distances are straight-line ("as the crow flies") in yards, switching to miles past a quarter mile. Directions are from true north.
+
 ## Before every trip
 
 Open **Layers → Save this view for offline** while you still have signal. Frame the area you'll hunt first; the save covers the whole screen. "Detailed" is right for most trips. This saves the map tiles plus owner and public-land details, so tapping a parcel still works with no service.
@@ -57,7 +111,9 @@ Open **Layers → Save this view for offline** while you still have signal. Fram
 | Wildlife Management Zones | MassWildlife |
 | Wind and forecast | Open-Meteo (no account needed) |
 | Sun, moon, legal light | Calculated on the phone with SunCalc |
-| Accounts, shared pins, live locations | Google Firebase (free Spark plan) |
+| Accounts, shared pins, live locations, group chat | Google Firebase (free Spark plan) |
+| Address search | MassGIS 911 address points |
+| Place search | USGS place names, MassGIS lakes and ponds, EEA open space, MassGIS town list |
 
 Without an account, pins, photos and tracks are stored **only on your phone**. Use Layers → Back up now and then. With an account they sync to Firebase, and your phone keeps a copy so everything works with no signal. Export GPX if you want your pins in other mapping apps.
 
@@ -74,3 +130,5 @@ Without an account, pins, photos and tracks are stored **only on your phone**. U
 - The season list is a summary, not the regulations. Check MassWildlife before you hunt.
 - Phones pause GPS when the screen locks, so track recording keeps the screen on by default.
 - Offline saves are capped at 30,000 tiles at a time. Zoom in or lower the detail for big areas.
+- Search covers Massachusetts only. Some local names aren't in the state or USGS lists (Hoosac Lake is listed as Cheshire Reservoir, for example).
+- Chat alerts need the app to be awake: recording, sharing, or open in the background.

@@ -173,7 +173,7 @@ body.sheet-open .pin-fab, body.sheet-open .crosshair { display: none; }
 .sheet-grip { height: 20px; display: grid; place-items: center; touch-action: none; flex: none; }
 .sheet-grip span { width: 44px; height: 5px; border-radius: 3px; background: var(--line); }
 .sheet-head { display: flex; align-items: center; gap: 10px; padding: 0 12px 6px 18px; flex: none; }
-.sheet-head h2 { margin: 0; flex: 1; font-family: var(--font-data); font-weight: 700; font-size: 24px; line-height: 1.1; }
+.sheet-head h2 { margin: 0; flex: 1; min-width: 0; font-family: var(--font-data); font-weight: 700; font-size: 24px; line-height: 1.1; overflow-wrap: anywhere; }
 .sheet-head .x { width: 44px; height: 44px; display: grid; place-items: center; border-radius: 12px; }
 .sheet-head .x svg { width: 22px; height: 22px; }
 .sheet-body { overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 4px 18px calc(20px + env(safe-area-inset-bottom) * 0); overscroll-behavior: contain; }
@@ -320,6 +320,79 @@ textarea.input { min-height: 84px; resize: vertical; }
 .item .ti { color: #fff; }
 
 
+/* search */
+.search-row { display: flex; gap: 8px; position: sticky; top: 0; z-index: 2; background: var(--surface); padding: 2px 0 10px; }
+.search-row .btn { width: 54px; padding: 0; flex: none; }
+.search-row .btn svg { width: 23px; height: 23px; }
+.sr-h { margin: 4px 0 2px; font-family: var(--font-data); font-weight: 700; font-size: 17px; color: var(--ink-2); }
+.item .end.small { font-size: 14px; color: var(--ink-2); font-weight: 600; }
+.smark { position: relative; width: 26px; height: 26px; }
+.smark i { position: absolute; inset: 1px; border-radius: 50%; background: #fff; border: 7px solid var(--blaze); box-shadow: 0 2px 6px rgba(0,0,0,.45); }
+.smark b { position: absolute; left: 50%; top: 29px; transform: translateX(-50%); white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis; padding: 2px 7px; border-radius: 8px; background: rgba(20,28,24,.88); color: #fff; font: 600 12.5px/1.3 var(--font-data); }
+.chip-split { padding: 0; gap: 0; }
+.chip-split button { display: inline-flex; align-items: center; gap: 8px; min-width: 0; padding: 8px 4px 8px 12px; font: inherit; color: inherit; }
+.chip-split button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 52vw; }
+.chip-split .chip-x { padding: 8px 12px 8px 8px; }
+.fab[hidden] { display: none; }
+#btnChat[data-count]:not([data-count=""])::after { background: var(--blaze); color: var(--blaze-ink); }
+
+/* group chat */
+.sheet.chat .sheet-body { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; padding-bottom: 10px; }
+.chat-top { display: flex; align-items: center; gap: 8px; flex: none; }
+.chat-top .filters { flex: 1; min-width: 0; margin: 0; padding: 0 0 6px; }
+.chat-bell { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border-radius: 999px; background: var(--surface-2); font-family: var(--font-data); font-weight: 600; font-size: 14px; color: var(--ink-2); flex: none; margin-bottom: 6px; }
+.chat-bell svg { width: 18px; height: 18px; }
+.chat-bell.on { color: var(--ink); }
+.chat-bell.on svg { color: var(--blaze); }
+.cbadge { display: inline-block; min-width: 18px; height: 18px; padding: 0 5px; margin-left: 4px; border-radius: 9px; background: var(--blaze); color: var(--blaze-ink); font: 700 12px/18px var(--font-data); text-align: center; }
+.chat-list { flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; padding: 2px 4px 10px; margin: 0 -4px; }
+.chat-empty { padding: 28px 6px; text-align: center; }
+.chat-more { text-align: center; padding: 4px 0 6px; }
+.chat-day { text-align: center; margin: 14px 0 4px; font: 600 13px var(--font-data); color: var(--ink-2); }
+.msg { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; max-width: 86%; }
+.msg.cont { margin-top: 3px; padding-left: 38px; }
+.msg.own { margin-left: auto; justify-content: flex-end; }
+.msg.own.cont { padding-left: 0; }
+.msg-av { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; color: #fff; font: 700 12px/1 var(--font-data); flex: none; margin-top: 19px; }
+.msg-body { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }
+.msg.own .msg-body { align-items: flex-end; }
+.msg-name { font: 600 13px var(--font-data); color: var(--ink-2); margin: 0 0 2px 4px; }
+.bubble { padding: 8px 12px; border-radius: 16px 16px 16px 6px; background: var(--surface-2); overflow-wrap: anywhere; }
+.msg.own .bubble { background: var(--blaze); color: var(--blaze-ink); border-radius: 16px 16px 6px 16px; }
+.msg-text { white-space: pre-wrap; }
+.msg-text a { color: inherit; text-decoration: underline; }
+.msg-time { font-size: 11.5px; color: var(--ink-2); margin: 2px 6px 0; }
+.spot { display: flex; align-items: center; gap: 10px; text-align: left; padding: 4px 0; min-width: 180px; }
+.msg-text + .spot { border-top: 1px solid rgba(0,0,0,.14); margin-top: 6px; padding-top: 8px; }
+.spot svg { width: 26px; height: 26px; flex: none; color: var(--blaze); }
+.msg.own .spot svg { color: var(--blaze-ink); }
+.spot b { display: block; }
+.spot small { font-size: 13.5px; opacity: .8; }
+.chat-compose { display: flex; align-items: flex-end; gap: 8px; flex: none; padding-top: 8px; border-top: 1px solid var(--line); }
+.chat-compose textarea.input { flex: 1; min-width: 0; min-height: 46px; height: 46px; max-height: 132px; resize: none; padding: 11px 12px; line-height: 1.35; }
+.chat-spotbtn, .chat-send { width: 46px; height: 46px; border-radius: 12px; display: grid; place-items: center; flex: none; }
+.chat-spotbtn { background: var(--surface-2); }
+.chat-send { background: var(--blaze); color: var(--blaze-ink); }
+.chat-spotbtn svg, .chat-send svg { width: 22px; height: 22px; }
+body.kb-open .sheet.chat { bottom: var(--kb); height: calc(var(--vvh) - 8px); max-height: calc(var(--vvh) - 8px); }
+
+/* measuring */
+.measure-bar { position: fixed; z-index: 885; left: 10px; right: 10px; bottom: calc(var(--tabs-h) + env(safe-area-inset-bottom) + 10px); max-width: 560px; margin: 0 auto; padding: 10px 12px; border-radius: 16px; background: var(--surface); color: var(--ink); box-shadow: var(--shadow); }
+.measure-bar[hidden], body.sheet-open .measure-bar { display: none; }
+.mb-read b { display: block; font: 700 24px/1.15 var(--font-data); }
+.mb-read small { display: block; min-height: 2.5em; margin-top: 2px; font-size: 14px; line-height: 1.25; color: var(--ink-2); }
+.mb-btns { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 8px; }
+.mb-btns button { min-height: 50px; padding: 4px 2px; border-radius: 12px; background: var(--surface-2); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; font-family: var(--font-data); font-weight: 600; font-size: 14px; }
+.mb-btns button svg { width: 20px; height: 20px; }
+.mb-btns button.primary { background: var(--blaze); color: var(--blaze-ink); }
+.mb-btns button:disabled { opacity: .4; cursor: default; }
+body.measuring .pin-fab { display: none; }
+body.measuring .fabs .fab:not(#btnMeasure):not(#btnLocate):not([data-tab=layers]) { display: none; }
+.mvert-hit { width: 36px; height: 36px; display: grid; place-items: center; }
+.mvert { width: 20px; height: 20px; border-radius: 50%; background: #fff; border: 4px solid var(--blaze); box-shadow: 0 1px 4px rgba(0,0,0,.5); box-sizing: border-box; }
+.mvert.first { background: var(--blaze); border-color: #fff; }
+.mlabel { position: absolute; transform: translate(-50%, -50%); white-space: nowrap; padding: 2px 7px; border-radius: 8px; background: rgba(20,28,24,.88); color: #fff; font: 600 13px/1.3 var(--font-data); pointer-events: none; }
+
 /* pocket mode */
 .pocket { position: fixed; inset: 0; z-index: 5000; background: #000; display: grid; place-items: center; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: default; }
 body.pocketed #map, body.pocketed .strip, body.pocketed .tabs, body.pocketed .fabs, body.pocketed .chips, body.pocketed .pin-fab, body.pocketed .crosshair { visibility: hidden; }
@@ -363,11 +436,20 @@ body.pocketed #map, body.pocketed .strip, body.pocketed .tabs, body.pocketed .fa
 <div class="chips" id="chips"></div>
 
 <div class="fabs">
+  <button class="fab" id="btnSearch" data-act="tab" data-tab="search" aria-label="Search for an address, place or coordinates">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg>
+  </button>
   <button class="fab" data-act="tab" data-tab="layers" aria-label="Map layers and offline maps">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/></svg>
   </button>
+  <button class="fab" id="btnMeasure" data-act="measure" aria-label="Measure distance and area" aria-pressed="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 16.5L16.5 3 21 7.5 7.5 21z"/><path d="M7 12.5l2 2M10 9.5l1.5 1.5M13 6.5l2 2M6.5 17.5l1.2 1.2" /></svg>
+  </button>
   <button class="fab" id="btnGroup" data-act="tab" data-tab="group" aria-label="Group: shared pins and live locations">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M3 19c.6-3.4 3-5.2 6-5.2s5.4 1.8 6 5.2"/><circle cx="17" cy="9" r="2.5"/><path d="M16.5 13.9c2.4.2 4 1.7 4.5 4.6"/></svg>
+  </button>
+  <button class="fab" id="btnChat" data-act="tab" data-tab="chat" aria-label="Group chat" hidden>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H10l-5 4v-4H4z"/><path d="M8 9.5h8M8 12.5h5" stroke-linecap="round"/></svg>
   </button>
   <button class="fab" id="btnLocate" data-act="locate" aria-label="Center on my location">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="2" fill="currentColor"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
@@ -375,6 +457,17 @@ body.pocketed #map, body.pocketed .strip, body.pocketed .tabs, body.pocketed .fa
   <button class="fab" id="btnCone" data-act="cone" aria-label="Show scent cone downwind" aria-pressed="false">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12L20 5v14z" opacity=".35" fill="currentColor" stroke="none"/><path d="M5 12L20 5M5 12l15 7"/><circle cx="5" cy="12" r="2" fill="currentColor"/></svg>
   </button>
+</div>
+
+<div class="measure-bar" id="measureBar" role="region" aria-label="Measure" hidden>
+  <div class="mb-read" aria-live="polite"><b id="mTotal">Tap the map to start</b><small id="mSub"></small></div>
+  <div class="mb-btns">
+    <button data-act="m-add" aria-label="Add a point at the crosshair"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Point</button>
+    <button data-act="m-me" aria-label="Add a point at my location"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="6.5"/><circle cx="12" cy="12" r="2" fill="currentColor"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>My spot</button>
+    <button data-act="m-undo" id="mUndo" aria-label="Remove the last point"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg>Undo</button>
+    <button data-act="m-shape" id="mShapeBtn" aria-pressed="false" aria-label="Close the shape to measure area"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l8-4 8 5-2 11-11 1z"/></svg><span id="mShape">Area</span></button>
+    <button data-act="m-done" class="primary" aria-label="Finish measuring and clear"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>Done</button>
+  </div>
 </div>
 
 <button class="pin-fab" data-act="drop-pin" aria-label="Drop a pin at the crosshair">
@@ -416,6 +509,7 @@ body.pocketed #map, body.pocketed .strip, body.pocketed .tabs, body.pocketed .fa
 <script src="vendor/leaflet/leaflet.js"></script>
 <script src="vendor/suncalc.js"></script>
 <script src="seasons.js"></script>
+<script src="towns.js"></script>
 <script src="firebase-config.js"></script>
 <script src="vendor/firebase.js"></script>
 <script src="app.js"></script>

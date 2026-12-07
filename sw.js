@@ -3,7 +3,7 @@
    - map tiles: saved-area cache first, then a capped runtime cache, then network
    - data APIs (parcel lookups, weather): straight to network; the app keeps its own copies */
 
-const VERSION = "greylock-v1.3.2";
+const VERSION = "greylock-v1.5.1";
 const SHELL_CACHE = `${VERSION}-shell`;
 const OFFLINE_TILES = "greylock-tiles-offline";   // tiles from saved areas, never trimmed here
 const RUNTIME_TILES = "greylock-tiles-runtime";   // tiles you scrolled past, capped
@@ -14,6 +14,7 @@ const SHELL = [
   "./index.html",
   "./app.js",
   "./seasons.js",
+  "./towns.js",
   "./firebase-config.js",
   "./vendor/firebase.js",
   "./manifest.webmanifest",
@@ -128,4 +129,20 @@ async function trimRuntime(cache) {
 
 self.addEventListener("message", (event) => {
   if (event.data === "skip-waiting") self.skipWaiting();
+});
+
+// tapping a chat alert opens Greylock on that group's chat
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const gid = (event.notification.data || {}).gid;
+  event.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const win = wins.find((w) => new URL(w.url).pathname.startsWith(new URL(self.registration.scope).pathname));
+    if (win) {
+      await win.focus();
+      if (gid) win.postMessage({ openChat: gid });
+    } else {
+      await self.clients.openWindow(gid ? `./?chat=${encodeURIComponent(gid)}` : "./");
+    }
+  })());
 });
