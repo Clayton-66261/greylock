@@ -3,7 +3,7 @@
    - map tiles: saved-area cache first, then a capped runtime cache, then network
    - data APIs (parcel lookups, weather): straight to network; the app keeps its own copies */
 
-const VERSION = "greylock-v1.5.1";
+const VERSION = "greylock-v1.5.2";
 const SHELL_CACHE = `${VERSION}-shell`;
 const OFFLINE_TILES = "greylock-tiles-offline";   // tiles from saved areas, never trimmed here
 const RUNTIME_TILES = "greylock-tiles-runtime";   // tiles you scrolled past, capped
@@ -41,7 +41,8 @@ function isTile(url) {
 }
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(SHELL_CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  // "reload" skips the browser's own cache, so an update never mixes new and old files
+  event.waitUntil(caches.open(SHELL_CACHE).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: "reload" })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (event) => {

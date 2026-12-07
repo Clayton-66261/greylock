@@ -1435,7 +1435,8 @@ const Cloud = (() => {
         if (gid === activeId) state.group = g;
         emit("auth");
       }, () => dropGroup(gid)));
-      watchChat(gid);
+      // chat must never stop a group from loading
+      try { watchChat(gid); } catch (e) { console.warn("chat unavailable", e); }
     }
     for (const [gid, f] of groupSubs) {
       if (!ids.includes(gid)) { f(); groupSubs.delete(gid); state.groups.delete(gid); unwatchChat(gid); }
@@ -1634,12 +1635,14 @@ const Cloud = (() => {
 
   /* chat: each group's latest messages stay live; older ones load when you scroll back */
   const CHAT_LIVE = 40, CHAT_PAGE = 40;
+  // chat needs the newer vendor/firebase.js; with the older file, chat stays hidden and everything else works
+  const chatReady = ["query", "orderBy", "limitToLast", "endBefore"].every((k) => typeof F[k] === "function");
   const chatSubs = new Map();
   state.chat = new Map();
   const chatCol = (gid) => F.collection(db, "groups", gid, "chat");
   const chatDoc = (d) => ({ ...d.data(), id: d.id, pending: !!(d.metadata && d.metadata.hasPendingWrites) });
   function watchChat(gid) {
-    if (chatSubs.has(gid)) return;
+    if (!chatReady || chatSubs.has(gid)) return;
     const box = { msgs: [], older: [], done: false, loaded: false };
     state.chat.set(gid, box);
     chatSubs.set(gid, F.onSnapshot(F.query(chatCol(gid), F.orderBy("ct"), F.limitToLast(CHAT_LIVE)), { includeMetadataChanges: true }, (snap) => {
@@ -1824,7 +1827,7 @@ const Cloud = (() => {
     activeId: () => activeId, groupIds: () => (state.profile ? idsOf(state.profile) : null), switchGroup, restoreGroup, primeToken,
     signUp, signIn, signOut, resetPassword, createGroup, joinGroup, leaveGroup, removeMember, setLocked,
     sendLive, stopLive, savePin, deletePin, getPhoto, optimistic, listTracks, getTrack, saveTrack, renameTrack, deleteTrack, deleteAccount, rename,
-    sendChat, deleteChat, loadEarlier, pollChatNative,
+    sendChat, deleteChat, loadEarlier, pollChatNative, chatReady,
   };
 })();
 
@@ -2355,7 +2358,7 @@ function markChatRead(gid) {
 function renderChatBadge() {
   const btn = $("#btnChat");
   if (!btn) return;
-  const groups = Cloud.state.user ? [...Cloud.state.groups.keys()] : [];
+  const groups = Cloud.state.user && Cloud.chatReady ? [...Cloud.state.groups.keys()] : [];
   btn.hidden = !groups.length;
   const n = groups.reduce((t, g) => t + unreadIn(g), 0);
   btn.dataset.count = n ? (n > 99 ? "99+" : String(n)) : "";
