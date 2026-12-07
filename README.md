@@ -1,6 +1,8 @@
-# Greylock: Massachusetts hunting map
+<p align="center"><img src="icons/logo.webp" alt="Greylock Map App" width="260"></p>
 
-A personal web app for your phone: property owners, public land, pins, tracks, wind, legal light and seasons. Installs to your home screen and keeps working with no signal in areas you save.
+# Greylock Map App: Massachusetts hunting map
+
+A personal web app for your phone: property owners, public land, pins shared with your hunting buddies, group chat, tracks, wind, legal light and seasons. Installs to your home screen and keeps working with no signal in areas you save.
 
 ## Put it online (one time, about 10 minutes)
 
@@ -36,7 +38,12 @@ Accounts let your group share pins and see each other on the map. It runs on Goo
 **Starting your group:** tap the people button on the map, create your account, then **Create** a group. Send the 8-character invite code to your family and hunting buddies. They install Greylock, create their own accounts, and enter the code. Once everyone's in, you can switch on **Lock the group** so the code stops working for anyone new.
 
 **How sharing works**
-- Pins are shared with the group by default. Turn off "Share with" on any pin to keep it private. Only the person who made a shared pin, or the group owner, can change or delete it.
+- **Pins are one shared pool.** Everyone who's in any group sees every shared pin, whichever group they're in. Groups are for location sharing and chat.
+- Turn on **Private** on a pin to keep it to yourself. Only the person who made a shared pin, or the Greylock admin, can change or delete it.
+- **Game labels:** tag a pin Deer, Turkey, Bear, Pheasant, Grouse, Woodcock, Waterfowl, Rabbit & hare, Squirrel or Coyote & fox (as many as fit). In the Pins list, pick a game to show only those pins, on the list and on the map; the chip at the top of the map turns it off. New pins start with the game you're filtering on.
+- **The Greylock admin** is the first group owner to open version 1.6 (open it yourself first after updating). The admin can tidy up anyone's shared pin. To change who it is, delete `config/founder` in Firestore → Data; the next group owner to open the app takes it.
+- **New groups** can only be started by someone already in a group (or the admin), so a stranger who finds the site and signs up can't see the shared pins. Newcomers join with an invite code.
+- Leaving your last group hides other people's shared pins from you; your own stay visible and editable. Deleting a group never touches the shared pins.
 - **Share my location** is off until you turn it on. It switches itself off an hour after legal light ends (or three hours after you start, if you turn it on after dark).
 - A home-screen web app can only send your location while it's open on screen. If your phone is locked, the group sees your last spot and how long ago it was. For safety, keep Find My or Google Maps sharing on as a backup.
 - Pin photos are shrunk and stored with the pin, because Firebase's file storage now requires a paid plan.
@@ -50,7 +57,9 @@ Accounts let your group share pins and see each other on the map. It runs on Goo
 - **Alerts:** in the Android and iPhone apps, Greylock asks once to show notifications. You get a notification for new messages while the app is recording a track or sharing your location with the screen off (it checks about once a minute). When the app is fully closed, nothing can alert you; a free Firebase project can't send push notifications without a paid plan and server code. In the home-screen web app, the bell at the top of the chat turns on alerts while Greylock is open in the background.
 - Each phone loads the newest 40 messages of each group when it starts, so chat adds a few hundred reads a day per person. That's small next to live locations.
 
-**After updating Greylock to the version with chat,** paste `firestore.rules` into Firestore → Rules again and click **Publish**. Without the new rules, messages won't send.
+**After updating Greylock to a new version that changes `firestore.rules`** (1.5 added chat, 1.6 added the shared pin pool): paste `firestore.rules` into Firestore → Rules and click **Publish**, ideally before uploading the website files. If the website goes first, nothing is lost: chat stays hidden and new shared pins wait on your account until the rules are published.
+
+**Moving to 1.6:** shared pins made in earlier versions live inside their group. Each person's pins move into the shared pool the first time that person opens 1.6; until then everyone still sees them, but only their maker's updated app can change them.
 
 ## Android app (optional)
 
@@ -76,6 +85,30 @@ Like the Android app, it's a native shell around the live site that keeps GPS re
 5. Open Greylock, allow location, and sign in.
 
 With a free Apple ID the app stops opening after 7 days. Plug in and click **Start** in Sideloadly again to renew it; your data stays. Sideloadly's automatic refresh can do this over Wi-Fi while the PC is on.
+
+### Getting the iPhone app from a Linux terminal
+
+These steps are written so you, or Claude Code on a Linux machine, can follow them as-is. The IPA can only be compiled on a Mac, so GitHub's Mac builders make it; Linux just downloads it.
+
+1. **Download the latest build:**
+   ```bash
+   curl -fL -o Greylock.ipa https://github.com/Clayton-66261/greylock/releases/download/iphone/Greylock.ipa
+   unzip -l Greylock.ipa | grep -m1 'Payload/App.app/'   # a real build lists Payload/App.app/...
+   ```
+   With the GitHub CLI signed in, this does the same: `gh release download iphone -R Clayton-66261/greylock -p Greylock.ipa --clobber`.
+2. **If curl says 404, nothing has been built yet.** The repository needs the `.github/workflows/ios.yml` file and the `ios-app/` folder (both in `greylock-ios.zip`). From a clone of the repository:
+   ```bash
+   git clone https://github.com/Clayton-66261/greylock.git && cd greylock
+   unzip -o /path/to/greylock-ios.zip -d .      # adds .github/workflows/ios.yml and ios-app/
+   git add .github ios-app && git commit -m "Add iPhone build" && git push
+   sleep 15   # give GitHub a moment to start the build, then follow it (about 10–15 minutes)
+   RUN=$(gh run list -R Clayton-66261/greylock --workflow ios.yml -L 1 --json databaseId -q '.[0].databaseId')
+   gh run watch "$RUN" -R Clayton-66261/greylock --exit-status
+   ```
+   Then run step 1 again. To rebuild later without changing anything: `gh workflow run ios.yml -R Clayton-66261/greylock`.
+3. **Installing:** Sideloadly runs only on Windows and macOS, so copy `Greylock.ipa` to that computer and follow the Sideloadly steps above. To install straight from Linux instead, open-source sideloaders that sign with a free Apple ID include Sideloader (github.com/Dadoum/Sideloader, a command-line tool) and Plume Impactor (on Flathub); the 7-day limit still applies.
+
+The Android app downloads the same way: `curl -fL -o Greylock.apk https://github.com/Clayton-66261/greylock/releases/download/android/Greylock.apk`, then `adb install -r Greylock.apk` with the phone plugged in and USB debugging on.
 
 ## Search
 
@@ -111,7 +144,7 @@ Open **Layers → Save this view for offline** while you still have signal. Fram
 | Wildlife Management Zones | MassWildlife |
 | Wind and forecast | Open-Meteo (no account needed) |
 | Sun, moon, legal light | Calculated on the phone with SunCalc |
-| Accounts, shared pins, live locations, group chat | Google Firebase (free Spark plan) |
+| Accounts, shared pin pool, live locations, group chat | Google Firebase (free Spark plan) |
 | Address search | MassGIS 911 address points |
 | Place search | USGS place names, MassGIS lakes and ponds, EEA open space, MassGIS town list |
 

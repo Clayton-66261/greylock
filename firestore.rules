@@ -3,9 +3,15 @@ rules_version = '2';
 // Greylock security rules. Paste into Firebase console → Firestore Database → Rules → Publish.
 //
 // users/{uid}/...            only that person can read or write (private pins, tracks)
+// pool/{pin}                 shared pins: everyone in any group can see them; only the person
+//                            who made one (or the Greylock admin) can change or delete it
+// config/founder             the Greylock admin: the first group owner to open version 1.6
 // groups/{code}              the invite code is the document id; anyone signed in who
-//                            knows it can look it up and join (unless locked)
-// groups/{code}/pins|live    members only; shared pins editable by their creator or the owner
+//                            knows it can look it up and join (unless locked). Only people
+//                            already in a group (or the admin) can start a new one.
+// groups/{code}/pins         older shared pins from before the pool; they move to the pool
+//                            when the person who made them opens the new version
+// groups/{code}/live         members only
 // groups/{code}/chat         members only; you post as yourself, messages can't be edited,
 //                            and the writer or the group owner can delete one
 
@@ -17,9 +23,45 @@ service cloud.firestore {
     function isMember(gid) { return signedIn() && request.auth.uid in groupData(gid).members; }
     function isGroupOwner(gid) { return signedIn() && groupData(gid).ownerUid == request.auth.uid; }
     function onlyChanges(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+    function memberOf(gid) { return request.auth.uid in get(/databases/$(database)/documents/groups/$(gid)).data.members; }
+    function myProfile() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function founderSet() { return exists(/databases/$(database)/documents/config/founder); }
+    function isFounder() { return signedIn() && get(/databases/$(database)/documents/config/founder).data.uid == request.auth.uid; }
+    // in at least one group: checked through the group your profile names, against that group's member list
+    function inPool() {
+      return signedIn() && (memberOf(myProfile().activeGroupId) || memberOf(myProfile().groupIds[0]) || isFounder());
+    }
 
     match /users/{uid}/{document=**} {
       allow read, write: if signedIn() && request.auth.uid == uid;
+    }
+
+    match /config/founder {
+      allow read: if signedIn();
+      // claimed once, by someone who owns an existing group; change it later in the Firebase console
+      allow create: if signedIn()
+        && request.resource.data.uid == request.auth.uid
+        && get(/databases/$(database)/documents/groups/$(request.resource.data.group)).data.ownerUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    match /pool/{pinId} {
+      allow read: if inPool() || (signedIn() && resource.data.ownerUid == request.auth.uid);
+      allow create: if inPool() && request.resource.data.ownerUid == request.auth.uid;
+      allow update: if signedIn()
+        && (resource.data.ownerUid == request.auth.uid || isFounder())
+        && request.resource.data.ownerUid == resource.data.ownerUid;
+      allow delete: if signedIn() && (resource.data.ownerUid == request.auth.uid || isFounder());
+
+      match /media/{mediaId} {
+        allow read: if inPool()
+          || (signedIn() && get(/databases/$(database)/documents/pool/$(pinId)).data.ownerUid == request.auth.uid);
+        allow write: if signedIn() && (
+          isFounder()
+          || (exists(/databases/$(database)/documents/pool/$(pinId))
+            && get(/databases/$(database)/documents/pool/$(pinId)).data.ownerUid == request.auth.uid)
+          || (!exists(/databases/$(database)/documents/pool/$(pinId)) && inPool()));
+      }
     }
 
     match /groups/{gid} {
@@ -28,7 +70,8 @@ service cloud.firestore {
 
       allow create: if signedIn()
         && request.resource.data.ownerUid == request.auth.uid
-        && request.resource.data.members == [request.auth.uid];
+        && request.resource.data.members == [request.auth.uid]
+        && (inPool() || !founderSet());
 
       allow update: if signedIn() && (
         // the owner can rename, lock, or remove members

@@ -11,9 +11,21 @@
 <meta name="description" content="Massachusetts hunting map: land ownership, public land, pins, tracks, wind and seasons. Works offline.">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-<link rel="icon" type="image/png" href="icons/favicon-32.png">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<!-- link previews in texts, chats and social posts -->
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Greylock Map App">
+<meta property="og:title" content="Greylock Map App">
+<meta property="og:description" content="Massachusetts hunting map: landowners and public land, shared pins and group chat, wind, legal light and seasons. Works with no signal.">
+<meta property="og:url" content="https://clayton-66261.github.io/greylock/">
+<meta property="og:image" content="https://clayton-66261.github.io/greylock/icons/cover.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Greylock Map App badge: the Mount Greylock war memorial tower over Berkshire hills">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
-<title>Greylock</title>
+<title>Greylock Map App</title>
 <style>
 @font-face { font-family: "Atkinson"; src: url("fonts/atkinson-hyperlegible-latin-400-normal.woff2") format("woff2"); font-weight: 400; font-display: swap; }
 @font-face { font-family: "Atkinson"; src: url("fonts/atkinson-hyperlegible-latin-700-normal.woff2") format("woff2"); font-weight: 700; font-display: swap; }
@@ -376,6 +388,11 @@ textarea.input { min-height: 84px; resize: vertical; }
 .chat-spotbtn svg, .chat-send svg { width: 22px; height: 22px; }
 body.kb-open .sheet.chat { bottom: var(--kb); height: calc(var(--vvh) - 8px); max-height: calc(var(--vvh) - 8px); }
 
+/* game labels on pins */
+.chipset { display: flex; flex-wrap: wrap; gap: 8px; }
+.chipset button { min-height: 40px; padding: 0 14px; border-radius: 999px; background: var(--surface-2); font-family: var(--font-data); font-weight: 600; font-size: 15px; }
+.chipset button.on { background: var(--blaze); color: var(--blaze-ink); }
+
 /* measuring */
 .measure-bar { position: fixed; z-index: 885; left: 10px; right: 10px; bottom: calc(var(--tabs-h) + env(safe-area-inset-bottom) + 10px); max-width: 560px; margin: 0 auto; padding: 10px 12px; border-radius: 16px; background: var(--surface); color: var(--ink); box-shadow: var(--shadow); }
 .measure-bar[hidden], body.sheet-open .measure-bar { display: none; }
@@ -392,6 +409,14 @@ body.measuring .fabs .fab:not(#btnMeasure):not(#btnLocate):not([data-tab=layers]
 .mvert { width: 20px; height: 20px; border-radius: 50%; background: #fff; border: 4px solid var(--blaze); box-shadow: 0 1px 4px rgba(0,0,0,.5); box-sizing: border-box; }
 .mvert.first { background: var(--blaze); border-color: #fff; }
 .mlabel { position: absolute; transform: translate(-50%, -50%); white-space: nowrap; padding: 2px 7px; border-radius: 8px; background: rgba(20,28,24,.88); color: #fff; font: 600 13px/1.3 var(--font-data); pointer-events: none; }
+
+/* launch screen and logo */
+.splash { position: fixed; inset: 0; z-index: 5000; display: grid; place-items: center; background: var(--hemlock); transition: opacity .45s ease, visibility .45s; }
+.splash img { width: min(74vw, 380px); height: auto; filter: drop-shadow(0 8px 18px rgba(0,0,0,.45)); animation: splash-in .5s ease-out both; }
+.splash.gone { opacity: 0; visibility: hidden; }
+@keyframes splash-in { from { opacity: 0; transform: scale(.94); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .splash, .splash img { transition: none; animation: none; } }
+.brand { display: block; width: 168px; height: auto; margin: 0 auto 6px; }
 
 /* pocket mode */
 .pocket { position: fixed; inset: 0; z-index: 5000; background: #000; display: grid; place-items: center; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; cursor: default; }
@@ -416,6 +441,8 @@ body.pocketed #map, body.pocketed .strip, body.pocketed .tabs, body.pocketed .fa
 </style>
 </head>
 <body>
+<div class="splash" id="splash" aria-hidden="true"><img src="icons/logo.webp" alt="" width="720" height="687" decoding="async"></div>
+<script>setTimeout(function () { var s = document.getElementById("splash"); if (s) s.classList.add("gone"); }, 4000);</script>
 <div id="map" role="application" aria-label="Hunting map"></div>
 <div class="crosshair" aria-hidden="true"></div>
 

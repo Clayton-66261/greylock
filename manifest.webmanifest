@@ -1,7 +1,7 @@
 {
-  "name": "Greylock Hunt Map",
+  "name": "Greylock Map App",
   "short_name": "Greylock",
-  "description": "Massachusetts land ownership, public land, waypoints, tracks, wind and seasons. Works offline.",
+  "description": "Massachusetts hunting map: landowners and public land, shared pins and group chat, wind, legal light and seasons. Works offline.",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",

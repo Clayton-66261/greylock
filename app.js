@@ -645,6 +645,9 @@ function renderChips() {
     }
     html += `<button class="chip" data-act="stop-guide" aria-label="Stop guiding to ${esc(guide.name)}">${upArrow(rot)}<span>${esc(guide.name)}: ${txt}</span></button>`;
   }
+  if (prefs.pinGame && GAMES[prefs.pinGame]) {
+    html += `<span class="chip chip-split"><button data-act="tab" data-tab="pins" aria-label="Pins: showing ${esc(GAMES[prefs.pinGame])} only">${PIN_SVG}<span>${esc(GAMES[prefs.pinGame])} pins only</span></button><button class="chip-x" data-act="pin-game-clear" aria-label="Show all pins"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></button></span>`;
+  }
   if (searchMark) {
     html += `<span class="chip chip-split"><button data-act="search-mark-go" aria-label="Show ${esc(searchMark.name)}">${PIN_SVG}<span>${esc(searchMark.name)}</span></button><button class="chip-x" data-act="search-mark-clear" aria-label="Remove this marker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg></button></span>`;
   }
@@ -1369,7 +1372,10 @@ const Cloud = (() => {
   const F = window.FB;
   const enabled = !!(cfg.apiKey && cfg.projectId && F);
   let auth = null, db = null;
-  const state = { enabled, ready: !enabled, user: null, profile: null, group: null, groupPins: [], myPins: [], live: [], error: null };
+  // pins: poolPins are shared with everyone in any group, myPins are private, groupPins are
+  // older shared pins still stored inside a group (moved to the pool when their maker updates)
+  const state = { enabled, ready: !enabled, user: null, profile: null, group: null, poolPins: [], poolOk: false, poolSynced: false, founder: undefined,
+    groupPins: [], myPins: [], live: [], error: null };
   const subs = {};
   const handlers = new Set();
   const emit = (what, data) => handlers.forEach((h) => { try { h(what, data); } catch (e) { console.error(e); } });
@@ -1390,8 +1396,8 @@ const Cloud = (() => {
       emit("auth");
     }
   }
-  // Every group you belong to is watched for its name and members; only the active
-  // group's pins and teammates are loaded onto the map.
+  // Every group you belong to is watched for its name, members, chat and any older pins;
+  // only the active group's teammates are loaded onto the map. Pins come from the shared pool.
   const groupSubs = new Map();
   state.groups = new Map();
   let activeId = null;
@@ -1399,15 +1405,22 @@ const Cloud = (() => {
   const cacheMiss = (snap) => !snap.exists() && snap.metadata && snap.metadata.fromCache;
 
   function onUser(u) {
-    unsub("user", "gpins", "mpins", "live");
+    unsub("user", "mpins", "live", "pool", "founder");
     groupSubs.forEach((f) => f()); groupSubs.clear();
     chatSubs.forEach((f) => f()); chatSubs.clear();
+    legacySubs.forEach((f) => f()); legacySubs.clear(); legacyPins.clear();
     state.groups = new Map();
     state.chat = new Map();
-    activeId = null;
-    Object.assign(state, { user: u, profile: null, group: null, groupPins: [], myPins: [], live: [], ready: true });
+    activeId = null; poolKey = null; founderTried = false;
+    Object.assign(state, { user: u, profile: null, group: null, poolPins: [], poolOk: false, poolSynced: false, founder: undefined, groupPins: [], myPins: [], live: [], ready: true });
     emit("auth"); emit("pins"); emit("live");
     if (!u) return;
+    subs.founder = F.onSnapshot(F.doc(db, "config", "founder"), (snap) => {
+      if (cacheMiss(snap)) return;
+      state.founder = snap.exists() ? snap.data() : null;
+      syncPool(); claimFounder();
+      emit("auth");
+    }, () => { state.founder = null; syncPool(); });
     subs.user = F.onSnapshot(F.doc(db, "users", u.uid), (snap) => {
       if (cacheMiss(snap)) return;
       const p = snap.exists() ? snap.data() : { name: u.displayName || "" };
@@ -1417,11 +1430,13 @@ const Cloud = (() => {
       }
       state.profile = p;
       syncGroups(idsOf(p), p.activeGroupId || p.groupId || null);
+      syncPool();
       emit("auth");
     }, (e) => { state.error = e.message; emit("auth"); });
     subs.mpins = F.onSnapshot(F.collection(db, "users", u.uid, "pins"), (snap) => {
       state.myPins = snap.docs.map((d) => ({ ...d.data(), id: d.id, src: "mine" }));
       emit("pins");
+      migrateSoon();
     }, () => {});
   }
   function syncGroups(ids, wantActive) {
@@ -1433,13 +1448,15 @@ const Cloud = (() => {
         if (!g || !(g.members || []).includes(uidNow())) { dropGroup(gid, !g); return; }
         state.groups.set(gid, g);
         if (gid === activeId) state.group = g;
+        claimFounder();
         emit("auth");
       }, () => dropGroup(gid)));
+      watchLegacyPins(gid);
       // chat must never stop a group from loading
       try { watchChat(gid); } catch (e) { console.warn("chat unavailable", e); }
     }
     for (const [gid, f] of groupSubs) {
-      if (!ids.includes(gid)) { f(); groupSubs.delete(gid); state.groups.delete(gid); unwatchChat(gid); }
+      if (!ids.includes(gid)) { f(); groupSubs.delete(gid); state.groups.delete(gid); unwatchChat(gid); unwatchLegacyPins(gid); }
     }
     const active = ids.includes(wantActive) ? wantActive : ids[0] || null;
     if (active !== activeId) attachActive(active);
@@ -1453,22 +1470,19 @@ const Cloud = (() => {
     groupSubs.delete(gid);
     state.groups.delete(gid);
     unwatchChat(gid);
+    unwatchLegacyPins(gid);
     const rest = idsOf(state.profile).filter((x) => x !== gid);
     F.setDoc(F.doc(db, "users", uidNow()), { groupIds: F.arrayRemove(gid), ...(activeId === gid ? { activeGroupId: rest[0] || null } : {}) }, { merge: true }).catch(() => {});
     if (activeId === gid) attachActive(rest[0] || null);
     emit("auth");
   }
   function attachActive(gid) {
-    unsub("gpins", "live");
+    unsub("live");
     activeId = gid;
     state.group = gid ? state.groups.get(gid) || null : null;
-    state.groupPins = []; state.live = [];
-    emit("pins"); emit("live"); emit("auth");
+    state.live = [];
+    emit("live"); emit("auth");
     if (!gid) return;
-    subs.gpins = F.onSnapshot(F.collection(db, "groups", gid, "pins"), (snap) => {
-      state.groupPins = snap.docs.map((d) => ({ ...d.data(), id: d.id, src: "group" }));
-      emit("pins");
-    }, () => {});
     subs.live = F.onSnapshot(F.collection(db, "groups", gid, "live"), (snap) => {
       state.live = snap.docs.map((d) => ({ ...d.data(), uid: d.id }));
       emit("live");
@@ -1478,6 +1492,100 @@ const Cloud = (() => {
     if (!state.groups.has(gid) || gid === activeId) return;
     attachActive(gid);
     F.setDoc(F.doc(db, "users", uidNow()), { activeGroupId: gid }, { merge: true }).catch(() => {});
+  }
+
+  /* the shared pin pool: everyone in any group sees every shared pin */
+  const isFounder = () => !!(state.founder && state.user && state.founder.uid === state.user.uid);
+  let poolKey = null, poolRetry = 0;
+  function syncPool() {
+    try { syncPoolNow(); } catch (e) { console.warn("shared pins unavailable", e); }
+  }
+  function syncPoolNow() {
+    const u = state.user;
+    if (!u || !state.profile || state.founder === undefined) return;
+    const ids = idsOf(state.profile);
+    const all = ids.length > 0 || isFounder();
+    const key = `${all}:${state.profile.activeGroupId || ""}:${ids.join(",")}`;
+    if (key === poolKey) return;
+    poolKey = key;
+    attachPool(all, key);
+  }
+  function attachPool(all, key) {
+    unsub("pool");
+    state.poolOk = false; state.poolSynced = false;
+    const u = state.user;
+    // outside every group you still see (and can edit) the shared pins you made
+    if (!all && !(F.query && F.where)) return;
+    const q = all ? F.collection(db, "pool") : F.query(F.collection(db, "pool"), F.where("ownerUid", "==", u.uid));
+    subs.pool = F.onSnapshot(q, (snap) => {
+      state.poolPins = snap.docs.map((d) => ({ ...d.data(), id: d.id, src: "pool" }));
+      state.poolOk = all;
+      if (!(snap.metadata && snap.metadata.fromCache)) state.poolSynced = true;
+      poolRetry = 0;
+      emit("pins");
+      migrateSoon();
+    }, () => {
+      // right after joining, the server may not have your new group yet: show your own, retry soon
+      if (!all || state.user !== u) return;
+      attachPool(false, key);
+      if (poolRetry++ < 3) setTimeout(() => { if (state.user === u && poolKey === key) attachPool(true, key); }, 4000 * poolRetry);
+    });
+  }
+  // the first group owner to open this version becomes the Greylock admin, who can tidy up any shared pin
+  let founderTried = false;
+  function claimFounder() {
+    if (founderTried || state.founder !== null || !state.user) return;
+    const own = [...state.groups.values()].find((g) => g.ownerUid === uidNow());
+    if (!own) return;
+    founderTried = true;
+    F.setDoc(F.doc(db, "config", "founder"), { uid: uidNow(), name: myName(), group: own.id, at: Date.now() }).catch(() => {});
+  }
+  // older shared pins stored inside groups (from before the pool, or from someone who hasn't updated)
+  const legacySubs = new Map(), legacyPins = new Map();
+  function flattenLegacy() {
+    const byId = new Map();
+    for (const list of legacyPins.values()) for (const p of list) byId.set(p.id, p);
+    state.groupPins = [...byId.values()];
+  }
+  function watchLegacyPins(gid) {
+    if (legacySubs.has(gid)) return;
+    legacySubs.set(gid, F.onSnapshot(F.collection(db, "groups", gid, "pins"), (snap) => {
+      legacyPins.set(gid, snap.docs.map((d) => ({ ...d.data(), id: d.id, src: "group", gid })));
+      flattenLegacy();
+      emit("pins");
+      migrateSoon();
+    }, () => {}));
+  }
+  function unwatchLegacyPins(gid) {
+    const f = legacySubs.get(gid);
+    if (f) f();
+    legacySubs.delete(gid);
+    if (legacyPins.delete(gid)) { flattenLegacy(); emit("pins"); }
+  }
+  // your pins still inside groups, and shared pins you saved before joining a group, move to the pool
+  const moving = new Set();
+  function migrateSoon() { clearTimeout(migrateSoon.t); migrateSoon.t = setTimeout(migratePins, 1200); }
+  function migratePins() {
+    const uid = uidNow();
+    if (!uid || !state.poolOk || !state.poolSynced) return;
+    const inPool = new Set(state.poolPins.map((p) => p.id));
+    const todo = [...state.groupPins.filter((p) => p.ownerUid === uid), ...state.myPins.filter((p) => p.private === false)];
+    for (const p of todo) if (!moving.has(`${p.src}:${p.gid || ""}:${p.id}`)) moveToPool(p, inPool.has(p.id));
+  }
+  async function moveToPool(p, already) {
+    const tag = `${p.src}:${p.gid || ""}:${p.id}`;
+    moving.add(tag);
+    try {
+      if (!already) {
+        const photo = await getPhotoData(p);
+        const { src, gid, ...rest } = p;
+        await F.setDoc(refFor({ id: p.id, src: "pool" }), { ...rest, private: false, shared: true, ownerUid: rest.ownerUid || uidNow(), ownerName: rest.ownerName || myName() });
+        if (photo) await F.setDoc(mediaFor({ id: p.id, src: "pool" }), { data: photo });
+      }
+      await F.deleteDoc(mediaFor(p)).catch(() => {});
+      await F.deleteDoc(refFor(p));
+      return true;
+    } catch (e) { moving.delete(tag); return false; }
   }
 
   // reads that fall back to the on-phone copy instead of hanging without signal
@@ -1518,7 +1626,8 @@ const Cloud = (() => {
     }
     await F.setDoc(F.doc(db, "users", uid), { groupIds: F.arrayUnion(code), activeGroupId: code }, { merge: true });
   }
-  // copies the pins you made in a group into your private pins, optionally removing them from the group
+  // pins you made that are still inside a group: into the shared pool when you can reach it,
+  // otherwise into your private pins (optionally removing them from the group)
   async function keepMyPins(gid, removeFromGroup) {
     const uid = uidNow();
     const snap = await getDocsSmart(F.collection(db, "groups", gid, "pins"));
@@ -1526,6 +1635,10 @@ const Cloud = (() => {
     for (const d of snap.docs) {
       const p = d.data();
       if (p.ownerUid !== uid) continue;
+      if (state.poolOk) {
+        if (await moveToPool({ ...p, id: d.id, src: "group", gid }, state.poolPins.some((x) => x.id === d.id))) n++;
+        continue;
+      }
       const { src, ...rest } = p;
       await F.setDoc(F.doc(db, "users", uid, "pins", d.id), { ...rest, id: d.id, shared: false });
       const m = await getDocSmart(F.doc(d.ref, "media", "photo")).catch(() => null);
@@ -1722,47 +1835,52 @@ const Cloud = (() => {
     return out;
   }
 
-  /* pins: shared ones live in the group, private ones under your account */
-  const pinRef = (id, src) => (src === "group" ? F.doc(db, "groups", activeId, "pins", id) : F.doc(db, "users", uidNow(), "pins", id));
-  const mediaRef = (id, src) => F.doc(pinRef(id, src), "media", "photo");
-  async function getPhotoData(id, src) {
-    try { const s = await getDocSmart(mediaRef(id, src)); return s.exists() ? s.data().data : null; } catch (e) { return null; }
+  /* pins: shared ones live in the pool, private ones under your account */
+  const refFor = (p) => (p.src === "pool" ? F.doc(db, "pool", p.id) : p.src === "group" ? F.doc(db, "groups", p.gid, "pins", p.id) : F.doc(db, "users", uidNow(), "pins", p.id));
+  const mediaFor = (p) => F.doc(refFor(p), "media", "photo");
+  async function getPhotoData(p) {
+    try { const s = await getDocSmart(mediaFor(p)); return s.exists() ? s.data().data : null; } catch (e) { return null; }
   }
   async function getPhoto(pin) {
-    const data = await getPhotoData(pin.id, pin.src);
+    const data = await getPhotoData(pin);
     return data ? (await fetch(data)).blob() : null;
   }
-  function optimistic(pin, removeFrom) {
-    const lists = { group: "groupPins", mine: "myPins" };
-    if (removeFrom && lists[removeFrom]) state[lists[removeFrom]] = state[lists[removeFrom]].filter((p) => p.id !== pin.id);
-    if (pin && lists[pin.src]) state[lists[pin.src]] = [...state[lists[pin.src]].filter((p) => p.id !== pin.id), pin];
+  const LISTS = { pool: "poolPins", mine: "myPins", group: "groupPins" };
+  function optimistic(pin, removed) {
+    if (removed && LISTS[removed.src]) {
+      state[LISTS[removed.src]] = state[LISTS[removed.src]].filter((p) => !(p.id === removed.id && (removed.src !== "group" || p.gid === removed.gid)));
+      if (removed.src === "group" && legacyPins.has(removed.gid)) legacyPins.set(removed.gid, legacyPins.get(removed.gid).filter((p) => p.id !== removed.id));
+    }
+    if (pin && LISTS[pin.src]) state[LISTS[pin.src]] = [...state[LISTS[pin.src]].filter((p) => p.id !== pin.id), pin];
     emit("pins");
   }
+  // Shared pins go to the pool. Before you're in any group they wait in your account,
+  // marked to share, and move over once you join one.
   // photo: undefined keeps the current one, null removes it, a Blob replaces it
-  async function savePin(pin, photo, prevSrc) {
-    const src = pin.shared && activeId ? "group" : "mine";
-    const { src: _ignored, ...rest } = pin;
-    const data = { ...rest, shared: src === "group", ownerUid: pin.ownerUid || uidNow(), ownerName: pin.ownerName || myName() };
-    const writes = [F.setDoc(pinRef(pin.id, src), data)];
+  async function savePin(pin, photo, prev) {
+    const src = pin.private ? "mine" : state.poolOk ? "pool" : "mine";
+    const { src: _s, gid: _g, ...rest } = pin;
+    const data = { ...rest, private: !!pin.private, shared: src === "pool", ownerUid: pin.ownerUid || uidNow(), ownerName: pin.ownerName || myName() };
+    const dest = { id: pin.id, src };
+    const writes = [F.setDoc(refFor(dest), data)];
     let carried;
-    if (prevSrc && prevSrc !== src) {
-      if (photo === undefined) carried = await getPhotoData(pin.id, prevSrc);
-      writes.push(F.deleteDoc(mediaRef(pin.id, prevSrc)).catch(() => {}), F.deleteDoc(pinRef(pin.id, prevSrc)));
+    const moved = prev && prev.src && (prev.src !== src || prev.src === "group");
+    if (moved) {
+      if (photo === undefined) carried = await getPhotoData(prev);
+      writes.push(F.deleteDoc(mediaFor(prev)).catch(() => {}), F.deleteDoc(refFor(prev)));
     }
-    if (photo === null) writes.push(F.deleteDoc(mediaRef(pin.id, src)));
-    else if (photo) writes.push(F.setDoc(mediaRef(pin.id, src), { data: await blobToDataURL(await shrinkImage(photo, 800, 0.62)) }));
-    else if (carried) writes.push(F.setDoc(mediaRef(pin.id, src), { data: carried }));
+    if (photo === null) writes.push(F.deleteDoc(mediaFor(dest)));
+    else if (photo) writes.push(F.setDoc(mediaFor(dest), { data: await blobToDataURL(await shrinkImage(photo, 800, 0.62)) }));
+    else if (carried) writes.push(F.setDoc(mediaFor(dest), { data: carried }));
     Promise.all(writes).catch((e) => toast(`Couldn’t sync that pin: ${e.message}`, 4000));
     const saved = { ...data, src };
-    optimistic(saved, prevSrc && prevSrc !== src ? prevSrc : null);
+    optimistic(saved, moved ? prev : null);
     return saved;
   }
   function deletePin(pin) {
-    F.deleteDoc(mediaRef(pin.id, pin.src)).catch(() => {});
-    F.deleteDoc(pinRef(pin.id, pin.src)).catch((e) => toast(`Couldn’t delete that pin: ${e.message}`, 4000));
-    const key = pin.src === "group" ? "groupPins" : "myPins";
-    state[key] = state[key].filter((p) => p.id !== pin.id);
-    emit("pins");
+    F.deleteDoc(mediaFor(pin)).catch(() => {});
+    F.deleteDoc(refFor(pin)).catch((e) => toast(`Couldn’t delete that pin: ${e.message}`, 4000));
+    optimistic(null, pin);
   }
 
   /* tracks: a light summary document plus a separate one holding the points */
@@ -1796,7 +1914,8 @@ const Cloud = (() => {
       const snap = await getDocsSmart(F.collection(db, "groups", gid, "pins")).catch(() => null);
       for (const d of snap ? snap.docs : []) if (d.data().ownerUid === uid) F.updateDoc(d.ref, { ownerName: name }).catch(() => {});
     }
-    for (const p of state.myPins) F.updateDoc(pinRef(p.id, "mine"), { ownerName: name }).catch(() => {});
+    for (const p of state.myPins) F.updateDoc(refFor(p), { ownerName: name }).catch(() => {});
+    for (const p of state.poolPins) if (p.ownerUid === uid) F.updateDoc(refFor(p), { ownerName: name }).catch(() => {});
     emit("auth");
   }
   async function deleteAccount(password) {
@@ -1810,6 +1929,11 @@ const Cloud = (() => {
         await F.deleteDoc(d.ref).catch(() => {});
       }
       await leaveGroup(gid).catch(() => {});
+    }
+    const mineShared = await F.getDocs(F.query(F.collection(db, "pool"), F.where("ownerUid", "==", uid))).catch(() => null);
+    for (const d of mineShared ? mineShared.docs : []) {
+      await F.deleteDoc(F.doc(d.ref, "media", "photo")).catch(() => {});
+      await F.deleteDoc(d.ref).catch(() => {});
     }
     for (const name of ["pins", "tracks", "trackpts"]) {
       const snap = await F.getDocs(F.collection(db, "users", uid, name));
@@ -1827,7 +1951,7 @@ const Cloud = (() => {
     activeId: () => activeId, groupIds: () => (state.profile ? idsOf(state.profile) : null), switchGroup, restoreGroup, primeToken,
     signUp, signIn, signOut, resetPassword, createGroup, joinGroup, leaveGroup, removeMember, setLocked,
     sendLive, stopLive, savePin, deletePin, getPhoto, optimistic, listTracks, getTrack, saveTrack, renameTrack, deleteTrack, deleteAccount, rename,
-    sendChat, deleteChat, loadEarlier, pollChatNative, chatReady,
+    sendChat, deleteChat, loadEarlier, pollChatNative, chatReady, isFounder,
   };
 })();
 
@@ -1866,6 +1990,12 @@ const PIN_TYPES = {
   note: { label: "Note", color: "#2F3B40", icon: '<path d="M3.5 4.5h9M3.5 8h9M3.5 11.5h5.5"/>' },
 };
 const WIND_TYPES = ["stand", "blind"];
+// what a pin is for; a pin can have several, and the pins list and map can show one at a time
+const GAMES = { deer: "Deer", turkey: "Turkey", bear: "Bear", pheasant: "Pheasant", grouse: "Grouse", woodcock: "Woodcock",
+  waterfowl: "Waterfowl", rabbit: "Rabbit & hare", squirrel: "Squirrel", coyote: "Coyote & fox" };
+const pinGames = (p) => (Array.isArray(p.game) ? p.game.filter((g) => GAMES[g]) : []);
+const gameText = (p) => pinGames(p).map((g) => GAMES[g]).join(", ");
+const pinShown = (p) => !prefs.pinGame || pinGames(p).includes(prefs.pinGame);
 let localPins = [];
 let pins = [];
 const pinMarkers = new Map();
@@ -1883,11 +2013,13 @@ const mateColor = (id) => {
 };
 const initials = (n) => String(n || "?").trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join("").toUpperCase() || "?";
 const firstName = (n) => String(n || "").trim().split(/\s+/)[0] || "Hunter";
-const isOthers = (p) => p.src === "group" && p.ownerUid && p.ownerUid !== Cloud.uid();
+const isShared = (p) => p.src === "pool" || p.src === "group";
+const isOthers = (p) => isShared(p) && p.ownerUid && p.ownerUid !== Cloud.uid();
+// your own pins, and (for the Greylock admin) anyone's shared pin; older in-group pins only by their maker
 function canEdit(p) {
-  if (!p || p.src !== "group") return true;
+  if (!p || !isShared(p)) return true;
   const uid = Cloud.uid();
-  return !!uid && (p.ownerUid === uid || (Cloud.state.group && Cloud.state.group.ownerUid === uid));
+  return !!uid && (p.ownerUid === uid || (p.src === "pool" && Cloud.isFounder()));
 }
 
 const typeIcon = (t) => `<span class="ti" style="background:${t.color}"><svg viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${t.icon}</svg></span>`;
@@ -1920,11 +2052,13 @@ function addPinMarker(pin) {
 }
 function refreshPins() {
   const byId = new Map();
-  for (const p of [...localPins, ...Cloud.state.myPins, ...Cloud.state.groupPins]) byId.set(p.id, p);
+  for (const p of [...localPins, ...Cloud.state.groupPins, ...Cloud.state.myPins, ...Cloud.state.poolPins]) byId.set(p.id, p);
   pins = [...byId.values()];
   const busy = editing && !editing.isNew ? editing.pin.id : null;
+  // with a game picked, other pins leave the map (the one being edited stays)
+  for (const p of pins) if (!pinShown(p) && p.id !== busy) byId.delete(p.id);
   for (const p of pins) {
-    if (p.id === busy) continue;
+    if (p.id === busy || !byId.has(p.id)) continue;
     const m = pinMarkers.get(p.id);
     if (!m) { addPinMarker(p); continue; }
     const sig = pinSig(p);
@@ -1934,13 +2068,15 @@ function refreshPins() {
     if (!byId.has(id) && id !== busy) { map.removeLayer(m); pinMarkers.delete(id); pinSigs.delete(id); }
   }
   if (sheetKind === "pins") renderPins();
+  renderChipsThrottled();
 }
 async function loadPins() {
   localPins = ((await DB.all("pins")) || []).map((p) => ({ ...p, src: "local" }));
   refreshPins();
 }
 const pinName = (p) => p.name || PIN_TYPES[p.type]?.label || "Pin";
-const pinWho = (p) => (p.src === "group" ? (p.ownerUid === Cloud.uid() ? "Shared by you" : `Shared by ${firstName(p.ownerName)}`) : p.src === "mine" ? "Private" : Cloud.signedIn() ? "On this phone only" : "");
+const pinWho = (p) => (isShared(p) ? (p.ownerUid === Cloud.uid() ? "Shared by you" : `Shared by ${firstName(p.ownerName)}`)
+  : p.src === "mine" ? (p.private === false ? "Shared once you join a group" : "Private") : Cloud.signedIn() ? "On this phone only" : "");
 async function pinPhoto(pin) {
   if (pin.src === "local") return DB.get("photos", pin.id).catch(() => null);
   return Cloud.getPhoto(pin).catch(() => null);
@@ -1949,19 +2085,27 @@ async function pinPhoto(pin) {
 function renderPins(open) {
   const loc = here();
   const filter = renderPins.filter || "all";
-  const types = [...new Set(pins.map((p) => p.type))];
-  const list = pins.filter((p) => filter === "all" || (filter === "mine" ? !isOthers(p) : filter === "group" ? p.src === "group" : p.type === filter))
+  const game = prefs.pinGame || "";
+  const inGame = pins.filter(pinShown);
+  const types = [...new Set(inGame.map((p) => p.type))];
+  const list = inGame.filter((p) => filter === "all" || (filter === "mine" ? !isOthers(p) : filter === "others" ? isOthers(p) : p.type === filter))
     .map((p) => ({ p, d: distM(loc, p) }))
     .sort((a, b) => a.d - b.d);
-  const inGroup = !!Cloud.state.group;
+  const inGroup = Cloud.signedIn() && pins.some(isOthers);
+  const gamesUsed = Object.keys(GAMES).filter((g) => pins.some((p) => pinGames(p).includes(g)));
   let html = `<div class="sec"><div class="actions" style="margin-top:0">
       <button class="btn primary" data-act="drop-pin">${ICON.plus} Pin at crosshair</button>
       ${me ? `<button class="btn" data-act="pin-me">Pin my location</button>` : ""}
     </div></div>`;
   if (pins.length) {
     const chip = (key, label) => `<button class="${filter === key ? "on" : ""}" data-act="pin-filter" data-type="${key}">${esc(label)}</button>`;
-    html += `<div class="filters" role="group" aria-label="Filter pins">${chip("all", `All ${pins.length}`)}${inGroup ? chip("group", Cloud.state.group.name || "Group") + chip("mine", "Mine") : ""}${types.map((t) => chip(t, PIN_TYPES[t]?.label || t)).join("")}</div>`;
-    html += `<ul class="list">${list.map(({ p, d }) => `<li><button class="item" data-act="open-pin" data-id="${p.id}">${typeIcon(PIN_TYPES[p.type] || PIN_TYPES.note)}<span class="meta"><b>${esc(pinName(p))}</b><small>${esc([PIN_TYPES[p.type]?.label, inGroup ? pinWho(p) : ""].filter(Boolean).join(", "))}${p.notes ? " – " + esc(p.notes.slice(0, 50)) : ""}</small></span><span class="end">${fmtDist(d)}<br><small class="muted">${dir16(bearingDeg(loc, p))}</small></span></button></li>`).join("")}</ul>`;
+    const gchip = (key, label) => `<button class="${game === key ? "on" : ""}" aria-pressed="${game === key}" data-act="pin-game-filter" data-game="${key}">${esc(label)}</button>`;
+    if (gamesUsed.length || game) {
+      html += `<div class="filters" role="group" aria-label="Show pins for">${gchip("", "Any game")}${[...new Set([...gamesUsed, ...(game ? [game] : [])])].map((g) => gchip(g, `${GAMES[g]} ${pins.filter((p) => pinGames(p).includes(g)).length}`)).join("")}</div>`;
+    }
+    html += `<div class="filters" role="group" aria-label="Filter pins">${chip("all", `All ${inGame.length}`)}${inGroup ? chip("mine", "Mine") + chip("others", "Others’") : ""}${types.map((t) => chip(t, PIN_TYPES[t]?.label || t)).join("")}</div>`;
+    if (game) html += `<p class="note" style="margin-top:0">Showing ${esc(GAMES[game])} pins here and on the map. ${pins.length - inGame.length} other pin${pins.length - inGame.length === 1 ? " is" : "s are"} hidden; pins with no game label are hidden too.</p>`;
+    html += `<ul class="list">${list.map(({ p, d }) => `<li><button class="item" data-act="open-pin" data-id="${p.id}">${typeIcon(PIN_TYPES[p.type] || PIN_TYPES.note)}<span class="meta"><b>${esc(pinName(p))}</b><small>${esc([PIN_TYPES[p.type]?.label, gameText(p), inGroup ? pinWho(p) : ""].filter(Boolean).join(", "))}${p.notes ? " – " + esc(p.notes.slice(0, 50)) : ""}</small></span><span class="end">${fmtDist(d)}<br><small class="muted">${dir16(bearingDeg(loc, p))}</small></span></button></li>`).join("")}</ul>`;
     html += `<p class="note">Sorted by distance from ${loc.gps ? "you" : "the map center"}.</p>`;
   } else {
     html += `<p class="empty">No pins yet. Move the crosshair to a stand, camera or scrape and tap “Pin at crosshair”.</p>`;
@@ -1982,7 +2126,9 @@ async function showPin(id) {
     ${pin.notes ? `<p style="white-space:pre-wrap;margin:12px 0 0">${esc(pin.notes)}</p>` : ""}
     <div id="pinPhotoBox"></div>
     </div>
+    ${pin.src === "group" && isOthers(pin) ? `<p class="note">${esc(firstName(pin.ownerName))}’s app hasn’t updated yet. This pin joins the shared pins when it does.</p>` : ""}
     <div class="sec"><dl class="kv">
+      ${gameText(pin) ? `<dt>Game</dt><dd>${esc(gameText(pin))}</dd>` : ""}
       ${winds ? `<dt>Good winds</dt><dd>${esc(winds)}</dd>` : ""}
       ${from ? `<dt>Distance</dt><dd>${from}</dd>` : ""}
       <dt>Zone</dt><dd>${zoneAt(pin) ? "WMZ " + esc(zoneAt(pin)) : "–"}</dd>
@@ -2002,7 +2148,7 @@ async function showPin(id) {
 
 let editing = null;
 function newPinAt(latlng, type = "stand") {
-  const pin = { id: uid(), type, name: "", notes: "", winds: [], lat: latlng.lat, lng: latlng.lng, created: Date.now(), updated: Date.now(), shared: !!Cloud.activeId(), src: null };
+  const pin = { id: uid(), type, name: "", notes: "", winds: [], game: prefs.pinGame ? [prefs.pinGame] : [], private: false, lat: latlng.lat, lng: latlng.lng, created: Date.now(), updated: Date.now(), src: null };
   const m = L.marker([pin.lat, pin.lng], { icon: pinIcon(type), draggable: true, zIndexOffset: 900 }).addTo(map);
   m.on("drag", () => { const ll = m.getLatLng(); if (editing) { editing.pin.lat = ll.lat; editing.pin.lng = ll.lng; const c = $("#editCoords"); if (c) c.textContent = fmtCoord(editing.pin); } });
   editing = { pin, isNew: true, temp: m, photo: undefined };
@@ -2013,21 +2159,26 @@ function editPin(id) {
   if (!pin || !canEdit(pin)) return;
   const m = pinMarkers.get(id);
   if (m) m.dragging.enable();
-  editing = { pin: { ...pin, winds: [...(pin.winds || [])] }, isNew: false, orig: { lat: pin.lat, lng: pin.lng }, photo: undefined };
+  // pins saved before the shared pool: private ones stay private, shared ones stay shared
+  const priv = pin.private !== undefined ? !!pin.private : pin.src === "mine" || pin.src === "local";
+  editing = { pin: { ...pin, winds: [...(pin.winds || [])], game: pinGames(pin), private: priv }, isNew: false, orig: { lat: pin.lat, lng: pin.lng }, photo: undefined };
   renderEditor();
 }
 async function renderEditor() {
   const e = editing;
   const p = e.pin;
   const existingPhoto = e.photo !== undefined ? e.photo : e.isNew ? null : await pinPhoto(p);
-  const group = Cloud.state.group;
+  const mineToShare = Cloud.signedIn() && (e.isNew || !p.ownerUid || p.ownerUid === Cloud.uid());
+  const noGroup = Cloud.signedIn() && !Cloud.state.poolOk;
   const html = `<div class="sec">
     <div class="types" role="radiogroup" aria-label="Pin type">${Object.entries(PIN_TYPES).map(([k, t]) => `<button role="radio" aria-checked="${p.type === k}" class="${p.type === k ? "on" : ""}" data-act="pin-type" data-type="${k}">${typeIcon(t)}${esc(t.label)}</button>`).join("")}</div>
+    <label class="f">Game</label>
+    <div class="chipset" role="group" aria-label="Game this pin is for">${Object.entries(GAMES).map(([k, label]) => `<button aria-pressed="${pinGames(p).includes(k)}" class="${pinGames(p).includes(k) ? "on" : ""}" data-act="pin-game" data-game="${k}">${esc(label)}</button>`).join("")}</div>
     <label class="f" for="pinName">Name</label>
     <input class="input" id="pinName" maxlength="60" placeholder="${esc((PIN_TYPES[p.type] || PIN_TYPES.note).label)}" value="${esc(p.name)}" autocomplete="off">
     <label class="f" for="pinNotes">Notes</label>
     <textarea class="input" id="pinNotes" placeholder="Height, access route, what you saw">${esc(p.notes)}</textarea>
-    ${group && (e.isNew || p.ownerUid === Cloud.uid() || !p.ownerUid) ? `<button class="toggle" data-act="pin-share" aria-pressed="${!!p.shared}"><span class="t-text">Share with ${esc(group.name)}<small>${p.shared ? "Everyone in your group sees this pin" : "Only you see this pin"}</small></span><span class="switch"></span></button>` : ""}
+    ${mineToShare ? `<button class="toggle" data-act="pin-private" aria-pressed="${!!p.private}"><span class="t-text">Private<small>${p.private ? "Only you see this pin" : noGroup ? "Shared once you join a group" : "Everyone in any of your groups sees this pin"}</small></span><span class="switch"></span></button>` : ""}
     ${WIND_TYPES.includes(p.type) ? `<label class="f">Winds this spot works in</label><div class="compass8" role="group" aria-label="Good winds">${DIRS8.map((d) => `<button aria-pressed="${p.winds.includes(d)}" class="${p.winds.includes(d) ? "on" : ""}" data-act="wind-toggle" data-dir="${d}">${d}</button>`).join("")}</div>` : ""}
     <label class="f">Photo</label>
     ${existingPhoto ? `<img class="photo" alt="Pin photo" src="${URL.createObjectURL(existingPhoto)}">` : ""}
@@ -2073,6 +2224,7 @@ async function savePin() {
   let pin = { ...e.pin, updated: Date.now() };
   if (!WIND_TYPES.includes(pin.type)) pin.winds = [];
   const prevSrc = e.isNew ? null : pin.src;
+  const prev = e.isNew ? null : pins.find((x) => x.id === pin.id) || pin;
   let photo = e.photo;
   if (Cloud.signedIn()) {
     if (prevSrc === "local") {
@@ -2081,7 +2233,7 @@ async function savePin() {
       await DB.del("pins", pin.id); await DB.del("photos", pin.id);
       localPins = localPins.filter((p) => p.id !== pin.id);
     }
-    pin = await Cloud.savePin(pin, photo, prevSrc === "local" ? null : prevSrc);
+    pin = await Cloud.savePin(pin, photo, prevSrc === "local" ? null : prev);
   } else {
     const { src, ...rest } = pin;
     await DB.put("pins", rest);
@@ -2100,7 +2252,7 @@ async function savePin() {
 }
 async function deletePin() {
   const pin = pins.find((p) => p.id === editing.pin.id) || editing.pin;
-  if (!confirm(`Delete “${pinName(pin)}”?${pin.src === "group" ? " It disappears for everyone in your group." : ""}`)) return;
+  if (!confirm(`Delete “${pinName(pin)}”?${isShared(pin) ? " It disappears for everyone." : ""}`)) return;
   if (pin.src === "local") {
     await DB.del("pins", pin.id); await DB.del("photos", pin.id);
     localPins = localPins.filter((p) => p.id !== pin.id);
@@ -2225,7 +2377,7 @@ async function moveLocalToAccount() {
   let n = 0, m = 0;
   for (const p of [...localPins]) {
     const photo = await DB.get("photos", p.id).catch(() => null);
-    await Cloud.savePin({ ...p, shared: false, src: null }, photo || undefined, null);
+    await Cloud.savePin({ ...p, private: true, src: null }, photo || undefined, null);
     await DB.del("pins", p.id); await DB.del("photos", p.id);
     n++;
   }
@@ -2250,7 +2402,7 @@ function renderGroup(open) {
     html = `<div class="sec"><p class="muted">Connecting…</p></div>`;
   } else if (!s.user) {
     const mode = renderGroup.mode || "signin";
-    html = `<div class="sec"><p class="note" style="margin-top:0">Sign in to share pins with your hunting group and see where everyone is while you hunt.</p>
+    html = `<div class="sec"><img class="brand" src="icons/logo.webp" alt="Greylock Map App"><p class="note" style="margin-top:0;text-align:center">Sign in to share pins with your hunting buddies, chat, and see where everyone is while you hunt.</p>
       <div class="seg" role="group" aria-label="Sign in or create account"><button class="${mode === "signin" ? "on" : ""}" data-act="auth-mode" data-mode="signin">Sign in</button><button class="${mode === "signup" ? "on" : ""}" data-act="auth-mode" data-mode="signup">Create account</button></div>
       ${mode === "signup" ? `<label class="f" for="authName">Your name, as your group sees it</label><input class="input" id="authName" autocomplete="name" maxlength="40">` : ""}
       <label class="f" for="authEmail">Email</label><input class="input" id="authEmail" type="email" autocomplete="email" inputmode="email">
@@ -2266,9 +2418,11 @@ function renderGroup(open) {
     } else {
       html += `<div class="sec"><div class="row"><div class="grow"><p style="margin:0">Signed in as <b>${esc(Cloud.myName())}</b></p><p class="note" style="margin-top:2px">${esc(me_.email || "")}</p></div><button class="btn" data-act="name-edit" aria-label="Change your name">Change name</button></div></div>`;
     }
+    const canStart = s.groups.size > 0 || Cloud.isFounder() || s.founder === null;
     const joinCreate = (first) => `<div class="sec"><h3>${first ? "Join your group" : "Join another group"}</h3><p class="note" style="margin-top:0">Enter the invite code someone sent you.</p>
         <div class="row"><input class="input grow" id="joinCode" placeholder="ABCD-1234" autocapitalize="characters" autocomplete="off" maxlength="9" style="text-transform:uppercase;font-family:var(--font-data);font-size:20px;letter-spacing:.08em"><button class="btn primary" data-act="group-join">Join</button></div></div>
-        <div class="sec"><h3>${first ? "Or start a new group" : "Start another group"}</h3><div class="row"><input class="input grow" id="groupName" placeholder="Group name" maxlength="40"><button class="btn" data-act="group-create">Create</button></div></div>
+        ${canStart ? `<div class="sec"><h3>${first ? "Or start a new group" : "Start another group"}</h3><div class="row"><input class="input grow" id="groupName" placeholder="Group name" maxlength="40"><button class="btn" data-act="group-create">Create</button></div></div>`
+          : `<p class="note">To keep the shared pins private, new groups can only be started by someone already in one. Ask a member for an invite code.</p>`}
         <div class="warn" id="groupErr" hidden></div>`;
     const myGroups = [...s.groups.values()].sort((x, y) => (x.name || "").localeCompare(y.name || ""));
     const past = Object.entries((s.profile && s.profile.pastGroups) || {}).filter(([code]) => !s.groups.has(code)).sort((a, b) => (b[1].at || 0) - (a[1].at || 0)).slice(0, 5);
@@ -2304,7 +2458,8 @@ function renderGroup(open) {
           return `<li><div class="item"><span class="ti" style="background:${mateColor(mb.uid)};font:700 14px var(--font-data)">${esc(initials(mb.name))}</span><span class="meta"><b>${esc(mb.name)}${mb.uid === g.ownerUid ? " <small class='muted'>owner</small>" : ""}</b><small>${esc(status)}</small></span>
             <span class="row">${sharing ? `<button class="btn" style="min-height:40px;padding:0 12px" data-act="mate-go" data-uid="${mb.uid}">Find</button>` : ""}${isOwner && mb.uid !== me_.uid ? `<button class="btn danger" style="min-height:40px;padding:0 12px" data-act="group-remove" data-uid="${mb.uid}" aria-label="Remove ${esc(mb.name)}">Remove</button>` : ""}</span></div></li>`;
         }).join("")}</ul>
-        ${isOwner ? `<button class="toggle" data-act="group-lock" aria-pressed="${!!g.locked}"><span class="t-text">Lock the group<small>Stops anyone new from joining with the code</small></span><span class="switch"></span></button>` : ""}</div>`;
+        ${isOwner ? `<button class="toggle" data-act="group-lock" aria-pressed="${!!g.locked}"><span class="t-text">Lock the group<small>Stops anyone new from joining with the code</small></span><span class="switch"></span></button>` : ""}
+        <p class="note">Groups are for location sharing and chat. Pins you don’t mark Private are shared with everyone in every group.${s.founder ? ` ${s.founder.uid === me_.uid ? "You’re" : `${esc(firstName(s.founder.name))} is`} the Greylock admin and can tidy up any shared pin.` : ""}</p></div>`;
       html += joinCreate(false) + pastHtml;
     }
     const localCount = localPins.length;
@@ -3758,10 +3913,25 @@ document.addEventListener("click", async (e) => {
       return;
     }
     case "photo-remove": readEditorFields(); editing.photo = null; return renderEditor();
-    case "pin-share":
+    case "pin-private":
       readEditorFields();
-      editing.pin.shared = !editing.pin.shared;
+      editing.pin.private = !editing.pin.private;
       return renderEditor();
+    case "pin-game": {
+      readEditorFields();
+      const g = el.dataset.game, list = pinGames(editing.pin);
+      editing.pin.game = list.includes(g) ? list.filter((x) => x !== g) : [...list, g];
+      return renderEditor();
+    }
+    case "pin-game-filter":
+      prefs.pinGame = el.dataset.game || "";
+      savePrefs();
+      refreshPins();
+      return renderPins();
+    case "pin-game-clear":
+      prefs.pinGame = "";
+      savePrefs();
+      return refreshPins();
     case "pin-save": return savePin();
     case "auth-mode": renderGroup.mode = el.dataset.mode; return renderGroup();
     case "auth-submit": return authSubmit();
@@ -3811,13 +3981,13 @@ document.addEventListener("click", async (e) => {
       const g = Cloud.state.group;
       const owner = g.ownerUid === Cloud.uid();
       if (!confirm(owner
-        ? `Delete “${g.name}” for everyone?\n\nPins you added move to your private pins. Other members’ pins stay with the deleted group, and you can restore it later.`
-        : `Leave “${g.name}”?\n\nYou’ll keep private copies of the pins you shared, and they stay in the group too.`)) return;
+        ? `Delete “${g.name}” for everyone?\n\nIts chat and location sharing end. Shared pins aren’t affected.`
+        : `Leave “${g.name}”?\n\nYou’ll stop seeing its chat and locations.${Cloud.state.groups.size === 1 ? " It’s your last group, so you’ll also stop seeing other people’s shared pins (yours stay)." : ""}`)) return;
       if (share.groups.includes(g.id)) setSharing(false, g.id);
       toast(owner ? "Deleting group…" : "Leaving group…");
       try {
         const r = await Cloud.leaveGroup(g.id);
-        const kept = r.kept ? ` ${r.kept} of your pin${r.kept === 1 ? "" : "s"} ${owner ? "moved" : "copied"} to your private pins.` : "";
+        const kept = r.kept ? ` ${r.kept} of your pin${r.kept === 1 ? "" : "s"} ${Cloud.state.poolOk ? "moved to the shared pins" : owner ? "moved to your private pins" : "copied to your private pins"}.` : "";
         toast((owner ? "Group deleted." : "You left the group.") + kept, 4200);
       } catch (err) { toast(friendlyError(err), 4000); }
       return;
@@ -4050,5 +4220,8 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") { if (pock
   if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
     navigator.serviceWorker.register("sw.js").catch(() => {});
   }
+  // the launch screen shows the logo for about a second, then the map
+  const splash = $("#splash");
+  if (splash) setTimeout(() => { splash.classList.add("gone"); setTimeout(() => splash.remove(), 600); }, Math.max(0, 1100 - performance.now()));
 })();
 })();
